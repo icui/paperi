@@ -470,10 +470,16 @@ public struct SlotSwipe: Equatable, Sendable {
     }
 
     /// How much further the release speed would carry, in progress units.
+    public private(set) var endedWithFlick = false
+
+    private func releaseVelocity(_ velocity: Double, lastTime: Double, at time: Double) -> Double {
+        velocity * max(0, 1 - max(0, time - lastTime) / 0.1)
+    }
+
     private func coast(travel: Double, velocity: Double, lastTime: Double, at time: Double) -> Double {
         // Stationary touches produce no move events. Fade stale velocity out
         // over 100 ms so a hold before release cannot act as a flick.
-        let releaseVelocity = velocity * max(0, 1 - max(0, time - lastTime) / 0.1)
+        let releaseVelocity = releaseVelocity(velocity, lastTime: lastTime, at: time)
         return abs(travel) >= Self.flickTravel ? releaseVelocity * coastTime : 0
     }
 
@@ -484,6 +490,7 @@ public struct SlotSwipe: Equatable, Sendable {
     }
 
     public mutating func end(at time: Double) -> Decision {
+        endedWithFlick = false
         switch state {
         case .active(let rawProg, _, let vel, let lastTime):
             let decision = horizontalDecision(raw: rawProg, velocity: vel, lastTime: lastTime, at: time)
@@ -501,6 +508,8 @@ public struct SlotSwipe: Equatable, Sendable {
             if case .turning = state { flickTravel = Self.shown(rawProg, origin: origin) }
             let commits = rawProg > 0
                 && releases(raw: flickTravel, clamped: Self.closeBand(rawProg), velocity: vel, lastTime: lastTime, at: time)
+            endedWithFlick = commits && flickTravel >= Self.flickTravel
+                && releaseVelocity(vel, lastTime: lastTime, at: time) >= max(0.01, config.flickVelocity)
             let decision: Decision
             switch state {
             case .closing: decision = commits ? .close : .snapBack

@@ -78,9 +78,11 @@ extension LiveManager {
         guard let state = commandSwipe else { return }
         commandSwipe = nil
         (touchSource as? EventTapTouchSource)?.holdsSequence = false
-        state.overlay?.fadeOut()
         let gesture = options.config.gesture
-        guard commit, let slot = state.slot, gesture.action(slot) != .none else { return }
+        guard commit, let slot = state.slot, gesture.action(slot) != .none else {
+            state.overlay?.finishGestureIndicator(committed: false)
+            return
+        }
         // The vertical swipes' release rule: travel plus the coast the release
         // speed would add, ignoring speed below `flickTravel` and speed that
         // has faded during a hold (no move events arrive while still).
@@ -88,7 +90,9 @@ extension LiveManager {
         let release = state.velocity * max(0, 1 - held / 0.1)
         let coastTime = max(0, gesture.commitThreshold - SlotSwipe.flickTravel) / max(0.01, gesture.flickVelocity)
         let coast = state.progress >= SlotSwipe.flickTravel ? max(0, release) * coastTime : 0
-        guard state.progress + coast >= gesture.commitThreshold else { return }
+        let committed = state.progress + coast >= gesture.commitThreshold
+        state.overlay?.finishGestureIndicator(committed: committed, quickFlick: release >= max(0.01, gesture.flickVelocity))
+        guard committed else { return }
         performStandalonePull(gesture.action(slot), slot: slot)
     }
 }

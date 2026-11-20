@@ -8,6 +8,41 @@ struct TouchSourceTests {
         ids.map { .init(id: AnyHashable($0), position: CGPoint(x: x, y: 0), phase: phase) }
     }
 
+    private func frame(_ ys: [Int: Double]) -> [EventTapTouchSource.Contact] {
+        ys.sorted { $0.key < $1.key }.map { .init(id: AnyHashable($0.key), position: CGPoint(x: 0.5, y: $0.value), phase: .moved) }
+    }
+
+    @Test func restingFingerBesideTwoFingerScrollNeverMovesTheSwipe() {
+        let source = EventTapTouchSource()
+        var events: [TouchEvent] = []
+        source.onEvent = { events.append($0) }
+        source.processContacts(frame([1: 0.5, 2: 0.5, 3: 0.3]), at: 1)
+        // Two fingers scroll up 1 mm per frame (trackpads are ~100 mm tall); the thumb rests.
+        for step in 1...10 {
+            let y = 0.5 + Double(step) * 0.01
+            source.processContacts(frame([1: y, 2: y, 3: 0.3]), at: 1 + Double(step) * 0.008)
+        }
+        #expect(events == [.begin(time: 1), .cancel])
+        // The scroll goes on; no swipe starts until every finger lifts.
+        source.processContacts(frame([1: 0.6, 2: 0.6, 3: 0.3]), at: 1.2)
+        #expect(events == [.begin(time: 1), .cancel])
+        source.stop()
+    }
+
+    @Test func withheldMotionIsDeliveredOnceFingersMoveTogether() {
+        let source = EventTapTouchSource()
+        var events: [TouchEvent] = []
+        source.onEvent = { events.append($0) }
+        source.processContacts(frame([1: 0.5, 2: 0.5, 3: 0.5]), at: 1)
+        // One finger starts late, then catches up.
+        source.processContacts(frame([1: 0.515, 2: 0.515, 3: 0.5]), at: 1.008)
+        #expect(events == [.begin(time: 1)])
+        source.processContacts(frame([1: 0.52, 2: 0.52, 3: 0.515]), at: 1.016)
+        guard case .move(let dx, let dy, let time)? = events.last else { Issue.record("Expected a move"); return }
+        #expect(dx == 0 && abs(dy - 0.055 / 3) < 1e-9 && time == 1.016)
+        source.stop()
+    }
+
     @Test func briefDropoutResumesWithNewIdentitiesWithoutJump() {
         let source = EventTapTouchSource()
         var events: [TouchEvent] = []

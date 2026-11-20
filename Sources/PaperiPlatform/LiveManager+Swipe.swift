@@ -47,6 +47,7 @@ extension LiveManager {
         /// releases before then and acts without flashing the indicator.
         var indicatorDue = 0.0
         var indicatorShown = false
+        var endedWithFlick = false
         /// Set when a swipe up closes a tab rather than the window: the window
         /// stays put and a close-tab indicator tracks the fingers instead.
         let tabClose: TabClose?
@@ -456,7 +457,7 @@ extension LiveManager {
                 return
             }
             slotSwipe = nil
-            finishGesture(decision, turnDirection: swipeReducer.turnDirection)
+            finishGesture(decision, quickFlick: swipeReducer.endedWithFlick)
 
         case .tap:
             guard options.config.gesture.tap == .tray else { return }
@@ -574,22 +575,26 @@ extension LiveManager {
     }
 
     /// Acts on a released gesture.
-    func finishGesture(_ decision: SlotSwipe.Decision, turnDirection: Direction) {
+    func finishGesture(_ decision: SlotSwipe.Decision, quickFlick: Bool) {
         if standaloneClose {
-            standaloneOverlay?.fadeOut(); standaloneOverlay = nil
+            let committed = decision == .turn || (windowCloseTarget == nil && decision == .close)
+            standaloneOverlay?.finishGestureIndicator(committed: committed, quickFlick: quickFlick)
+            standaloneOverlay = nil
             standaloneClose = false
             if let target = windowCloseTarget {
                 windowCloseTarget = nil
                 if decision == .turn { closeWholeWindow(target.window, pid: target.pid) }
                 return
             }
-            if decision == .close || decision == .turn { performStandalonePull(standaloneAction, slot: standaloneSlot, restoreManagedFocus: true) }
+            if committed { performStandalonePull(standaloneAction, slot: standaloneSlot, restoreManagedFocus: true) }
             return
         }
         if standalonePull {
-            standaloneOverlay?.fadeOut(); standaloneOverlay = nil
+            let committed = decision == .pull || decision == .turn
+            standaloneOverlay?.finishGestureIndicator(committed: committed, quickFlick: quickFlick)
+            standaloneOverlay = nil
             standalonePull = false
-            if decision == .pull || decision == .turn {
+            if committed {
                 performStandalonePull(standaloneAction, slot: standaloneSlot)
             }
             return
@@ -598,6 +603,7 @@ extension LiveManager {
         case .commit(let direction):
             endSwipe(commit: true, direction: direction)
         case .close, .pull, .turn:
+            swipe?.endedWithFlick = quickFlick
             endSwipe(commit: true)
         case .snapBack:
             endSwipe(commit: false)
@@ -645,7 +651,7 @@ extension LiveManager {
         guard enterSwipe(&reducer) else { slotSwipe = nil; return }
         if let end {
             slotSwipe = nil
-            finishGesture(end, turnDirection: reducer.turnDirection)
+            finishGesture(end, quickFlick: reducer.endedWithFlick)
         } else {
             slotSwipe = reducer
         }
@@ -1760,7 +1766,17 @@ extension LiveManager {
         swipeMetrics["closeMethod"] = method.rawValue
         swipeMetrics["tabClose"] = mode.rawValue
         if method == .key { focusManagedWindowAfterCommandW() }
-        if method == .none { overlay.retractIndicator(duration: 0.18) }
+        if method == .none {
+            overlay.retractIndicator(duration: 0.18)
+            overlay.fadeOut()
+        } else {
+            // A flick can commit before the tracking indicator’s display delay.
+            if !state.indicatorShown {
+                overlay.trackIndicator(state.indicatorStyle, window: wid, progress: state.targetProgress,
+                                       threshold: options.config.gesture.commitThreshold)
+            }
+            overlay.finishGestureIndicator(committed: true, quickFlick: state.endedWithFlick)
+        }
         swipeTask = Task { [weak self] in
             var gone = false
             if method != .none {
@@ -1778,7 +1794,7 @@ extension LiveManager {
                 }
             }
             guard let self, self.swipe?.generation == generation, !Task.isCancelled else { return }
-            overlay.fadeOut(); self.swipe = nil; self.swipeTask = nil; self.resumeDeferredGestureSoon()
+            self.swipe = nil; self.swipeTask = nil; self.resumeDeferredGestureSoon()
             self.swipeMetrics["state"] = gone ? "tabClosed" : (method == .none ? "noCloseButton" : "closeRefused")
             self.swipeMetrics["closeMS"] = (ProcessInfo.processInfo.systemUptime - released) * 1000
             self.swipeMetrics["totalMS"] = (ProcessInfo.processInfo.systemUptime - self.swipeBegan) * 1000

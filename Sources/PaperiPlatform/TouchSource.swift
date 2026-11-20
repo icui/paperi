@@ -44,6 +44,19 @@ public final class EventTapTouchSource: TouchSource {
     /// This sequence's fingers came together too slowly; no swipe starts
     /// until every finger lifts.
     private var staggered = false
+    /// Each finger's travel (millimetres) since the sequence began, until
+    /// every finger is seen moving together. Motion is withheld meanwhile.
+    private var fingerTravel: [AnyHashable: CGVector] = [:]
+    private var coherent = false
+    private var withheld = (dx: 0.0, dy: 0.0)
+    /// Mean travel at which fingers that all move along count as a swipe;
+    /// below the reducer's axis lock, so a real swipe is not delayed.
+    nonisolated static let coherenceTravel = 1.0
+    /// Each finger must have covered this share of the mean travel, along it.
+    nonisolated static let coherenceShare = 0.5
+    /// Mean travel by which a finger that has not followed (a resting thumb
+    /// or palm beside a two-finger scroll) rejects the sequence.
+    nonisolated static let incoherenceTravel = 4.0
     private var pendingReleaseTime: Double?
     private var releaseTask: Task<Void, Never>?
     private var appGestureBlocker: AppGestureBlocker?
@@ -257,6 +270,7 @@ public final class EventTapTouchSource: TouchSource {
                 // from this frame without counting the missing interval as motion.
                 clearPendingRelease()
                 activeTouches = Dictionary(uniqueKeysWithValues: down.map { ($0.id, $0.position) })
+                if !coherent { fingerTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) }) }
                 if verbose { FileHandle.standardError.write(Data("[paperi] recovered brief finger dropout\n".utf8)) }
                 return
             }
@@ -276,14 +290,38 @@ public final class EventTapTouchSource: TouchSource {
                 totalDy += dy
                 if contact.phase == .moved || abs(dx) > 1e-5 || abs(dy) > 1e-5 { anyMoved = true }
                 activeTouches[contact.id] = contact.position
+                if !coherent, let travel = fingerTravel[contact.id] {
+                    let mm = 25.4 / 72
+                    fingerTravel[contact.id] = CGVector(dx: travel.dx + dx * contact.deviceSize.width * mm,
+                                                        dy: travel.dy + dy * contact.deviceSize.height * mm)
+                }
             }
             if anyMoved {
-                swipeTravel += hypot(totalDx / Double(down.count), totalDy / Double(down.count))
+                var dx = totalDx / Double(down.count)
+                var dy = totalDy / Double(down.count)
+                if !coherent {
+                    withheld.dx += dx
+                    withheld.dy += dy
+                    switch Self.coherence(Array(fingerTravel.values)) {
+                    case nil: return
+                    case false?:
+                        if verbose { FileHandle.standardError.write(Data("[paperi] swipe ignored: a finger did not move with the others\n".utf8)) }
+                        staggered = true
+                        finish(.cancel)
+                        return
+                    case true?:
+                        coherent = true
+                        dx = withheld.dx
+                        dy = withheld.dy
+                        withheld = (0, 0)
+                    }
+                }
+                swipeTravel += hypot(dx, dy)
                 if !establishedSwipe, swipeTravel >= 0.01 {
                     establishedSwipe = true
                     appGestureBlocker?.setSwipeEstablished(true)
                 }
-                onEvent?(.move(dx: totalDx / Double(down.count), dy: totalDy / Double(down.count), time: timestamp))
+                onEvent?(.move(dx: dx, dy: dy, time: timestamp))
             }
         } else if down.count == fingers && down.count == contacts.count && !staggered {
             if let first = landedAt.values.min(), timestamp - first > Self.swipeLandingSpread {
@@ -296,9 +334,30 @@ public final class EventTapTouchSource: TouchSource {
             }
             resetSwipeOwnership()
             activeTouches = Dictionary(uniqueKeysWithValues: down.map { ($0.id, $0.position) })
+            fingerTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) })
+            coherent = false
+            withheld = (0, 0)
             tracking = true
             if verbose { FileHandle.standardError.write(Data("[paperi] touch gesture began with \(fingers) fingers\n".utf8)) }
             onEvent?(.begin(time: timestamp))
         }
+    }
+}
+
+extension EventTapTouchSource {
+    /// Whether fingers that travelled `travel` (millimetres each) move as one
+    /// swipe: `true` once every finger follows the mean motion, `false` once
+    /// the mean has gone far without one of them, `nil` while undecided.
+    nonisolated static func coherence(_ travel: [CGVector]) -> Bool? {
+        guard !travel.isEmpty else { return nil }
+        let mean = CGVector(dx: travel.map(\.dx).reduce(0, +) / Double(travel.count),
+                            dy: travel.map(\.dy).reduce(0, +) / Double(travel.count))
+        let length = hypot(mean.dx, mean.dy)
+        guard length >= coherenceTravel else { return nil }
+        let followed = travel.allSatisfy {
+            ($0.dx * mean.dx + $0.dy * mean.dy) / length >= coherenceShare * length
+        }
+        if followed { return true }
+        return length >= incoherenceTravel ? false : nil
     }
 }

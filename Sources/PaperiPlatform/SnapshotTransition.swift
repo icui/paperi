@@ -691,10 +691,19 @@ import PaperiCore
         return indicator
     }
 
+    /// Complete the ring before the committed hint fades.
+    func finishGestureIndicator(committed: Bool, quickFlick: Bool = false) {
+        guard committed else { fadeOut(); return }
+        let hold = 0.12
+        let fade = 0.30
+        tabIndicator?.finishProgress(duration: quickFlick ? 0.06 : hold)
+        fadeOut(duration: fade, hold: hold)
+    }
+
     /// Fades the overlay out over the real windows, then removes it. The
     /// transition is finished at once: a new swipe can start during the fade,
     /// and its capture leaves the fading overlay out.
-    func fadeOut(duration: Double = 0.18) {
+    func fadeOut(duration: Double = 0.18, hold: Double = 0) {
         stopFrameClock()
         guard let overlay = window else { return }
         window = nil
@@ -703,16 +712,23 @@ import PaperiCore
         guard duration > 0 else { overlay.orderOut(nil); return }
         let number = CGWindowID(overlay.windowNumber)
         Self.fading.insert(number)
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            overlay.animator().alphaValue = 0
-        }, completionHandler: {
-            MainActor.assumeIsolated {
-                overlay.orderOut(nil)
-                Self.fading.remove(number)
-            }
-        })
+        func fade() {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(name: hold > 0 ? .easeInEaseOut : .easeOut)
+                overlay.animator().alphaValue = 0
+            }, completionHandler: {
+                MainActor.assumeIsolated {
+                    overlay.orderOut(nil)
+                    Self.fading.remove(number)
+                }
+            })
+        }
+        if hold > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { fade() }
+        } else {
+            fade()
+        }
     }
 
     private static let level = NSWindow.Level.floating
@@ -902,6 +918,20 @@ struct GestureIndicatorStyle {
         flash.toValue = value ? style.armedColor : Self.idle
         flash.duration = 0.12
         pill.add(flash, forKey: "armed")
+    }
+
+    func finishProgress(duration: Double) {
+        let fill = ring.presentation()?.strokeEnd ?? ring.strokeEnd
+        let animation = CABasicAnimation(keyPath: "strokeEnd")
+        animation.fromValue = fill
+        animation.toValue = 1
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        ring.strokeEnd = 1
+        if fill < 1 {
+            ring.add(animation, forKey: "strokeEnd")
+        }
     }
 
     func retract(duration: Double) {
