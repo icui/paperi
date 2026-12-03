@@ -31,3 +31,6 @@ int paperi_mt_fingers_down(void);
 // Seconds from the first finger touching an empty trackpad to the latest
 // finger landing, for the trackpad with fingers down (largest if several).
 double paperi_mt_landing_spread(void);
+// Monotonic token incremented whenever a trackpad goes from no fingers to some.
+// Returns 0 before any touch sequence has been observed.
+uint64_t paperi_mt_sequence(void);

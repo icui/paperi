@@ -28,10 +28,11 @@ import PaperiBridge
 /// parsing touch events, so deciding is cheap and never waits on AppKit.
 struct AppGestureFilter: Equatable {
     enum Input: Equatable {
-        /// Current number of fingers on the trackpad, and seconds from the
-        /// first of them touching an empty trackpad to the latest landing.
-        /// Never dropped.
-        case fingers(down: Int, landingSpread: Double = 0)
+        /// Current number of fingers on the trackpad, seconds from the first of
+        /// them touching an empty trackpad to the latest landing, and whether
+        /// the touch source rejected this sequence (e.g. incoherent palm beside
+        /// a two-finger scroll). Never dropped.
+        case fingers(down: Int, landingSpread: Double = 0, rejected: Bool = false)
         /// A touch (NSEventTypeGesture) frame.
         case touchFrame
         /// A scroll wheel event. Phases use CGScrollPhase / CGMomentumScrollPhase values.
@@ -57,9 +58,9 @@ struct AppGestureFilter: Equatable {
     var swipeEstablished = false
     /// More fingers than the swipe uses were down in this sequence.
     private(set) var systemSequence = false
-    /// The swipe's fingers came together too slowly to be one hand placing
-    /// them (e.g. a scroll joined by the other hand). Like the touch source,
-    /// leave the sequence to apps until every finger lifts.
+    /// The swipe's fingers came together too slowly or failed coherence (e.g. a
+    /// scroll joined by the other hand or a resting palm). Like the touch
+    /// source, leave the sequence to apps until every finger lifts.
     private(set) var staggeredSequence = false
     /// Momentum from a scroll that was cut off by a claimed sequence.
     private(set) var swallowMomentum = false
@@ -75,13 +76,19 @@ struct AppGestureFilter: Equatable {
     /// Returns true when the event should be dropped.
     mutating func shouldDrop(_ input: Input) -> Bool {
         switch input {
-        case .fingers(let down, let landingSpread):
+        case .fingers(let down, let landingSpread, let rejected):
             if fingersDown == 0, down > 0 { swallowGestureTail = false }
             fingersDown = down
             if down == 0 {
                 claimed = false
                 systemSequence = false
                 staggeredSequence = false
+            } else if rejected {
+                claimed = false
+                staggeredSequence = true
+                swallowGestureTail = false
+                swallowScrollTail = false
+                swallowMomentum = false
             } else if down > fingers, !swipeEstablished {
                 claimed = false
                 systemSequence = true
@@ -210,6 +217,7 @@ final class AppGestureBlocker: @unchecked Sendable {
     private var validation = FingerCountValidation()
     private var blockingStatus = "unavailable"
     private var establishedSwipe = false
+    private var rejectedSequence: UInt64 = 0
     private var filter: AppGestureFilter
     private var machPort: CFMachPort?
     private var runLoop: CFRunLoop?
@@ -255,6 +263,20 @@ final class AppGestureBlocker: @unchecked Sendable {
     func setSwipeEstablished(_ established: Bool) {
         lock.lock()
         establishedSwipe = established
+        lock.unlock()
+    }
+
+    func currentSequence() -> UInt64 {
+        paperi_mt_sequence()
+    }
+
+    /// Releases the claim for a specific touch sequence rejected by the touch
+    /// source (e.g. incoherent palm beside a two-finger scroll) so app scrolling
+    /// resumes immediately without affecting any later sequence.
+    func rejectSequence(_ sequence: UInt64) {
+        guard sequence != 0 else { return }
+        lock.lock()
+        rejectedSequence = sequence
         lock.unlock()
     }
 
@@ -357,11 +379,15 @@ final class AppGestureBlocker: @unchecked Sendable {
         } else {
             return Unmanaged.passUnretained(event)
         }
+        let sequence = paperi_mt_sequence()
         lock.lock()
         filter.swipeEstablished = establishedSwipe
+        let rejected = sequence != 0 && sequence == rejectedSequence
         lock.unlock()
         let wasClaimed = filter.claimed
-        _ = filter.shouldDrop(.fingers(down: Int(paperi_mt_fingers_down()), landingSpread: paperi_mt_landing_spread()))
+        _ = filter.shouldDrop(.fingers(down: Int(paperi_mt_fingers_down()),
+                                       landingSpread: paperi_mt_landing_spread(),
+                                       rejected: rejected))
         let closingBlockedScroll = filter.appScrollOpen && (filter.claimed || filter.swallowScrollTail)
         let drop = filter.shouldDrop(input)
         if !drop, closingBlockedScroll, case .scroll(let phase, _, _) = input,

@@ -41,22 +41,41 @@ public final class EventTapTouchSource: TouchSource {
     /// every current touch, so fingers missing from a frame are dropped even
     /// if their lift was never reported.
     private var landedAt: [AnyHashable: Double] = [:]
-    /// This sequence's fingers came together too slowly; no swipe starts
-    /// until every finger lifts.
+    /// This sequence's fingers came together too slowly or failed coherence;
+    /// no swipe starts until every finger lifts.
     private var staggered = false
     /// Each finger's travel (millimetres) since the sequence began, until
     /// every finger is seen moving together. Motion is withheld meanwhile.
     private var fingerTravel: [AnyHashable: CGVector] = [:]
+    /// Distance-decayed recent travel (millimetres) per finger, tracked
+    /// throughout the swipe so a palm that shifts slightly at first and then
+    /// sits still while two fingers keep scrolling cancels the gesture.
+    private var recentTravel: [AnyHashable: CGVector] = [:]
     private var coherent = false
     private var withheld = (dx: 0.0, dy: 0.0)
-    /// Mean travel at which fingers that all move along count as a swipe;
-    /// below the reducer's axis lock, so a real swipe is not delayed.
-    nonisolated static let coherenceTravel = 1.0
+    /// Multitouch sequence token captured when this gesture began, used to
+    /// release the app gesture blocker if coherence rejects the sequence.
+    private var mtSequence: UInt64 = 0
+    /// Mean travel at which fingers that all move along count as a swipe:
+    /// large enough to sit past typical initial palm-settle shifts (~0.5–1 mm),
+    /// while remaining near the reducer's axis lock so real swipes feel instant.
+    nonisolated static let coherenceTravel = 1.8
     /// Each finger must have covered this share of the mean travel, along it.
-    nonisolated static let coherenceShare = 0.5
+    nonisolated static let coherenceShare = 0.55
     /// Mean travel by which a finger that has not followed (a resting thumb
     /// or palm beside a two-finger scroll) rejects the sequence.
     nonisolated static let incoherenceTravel = 4.0
+    /// Exponential distance decay (millimetres of mean motion) for ongoing
+    /// coherence checks. Vector-valued so micro-jitter and reversals cancel out
+    /// linearly without false rejections.
+    nonisolated static let coherenceWindow = 6.0
+    /// Decayed mean vector length (millimetres) needed before ongoing coherence
+    /// can cancel an already-coherent gesture (~3.2 mm of straight mean travel).
+    nonisolated static let sustainedCoherenceTravel = 2.5
+    /// Minimum share of recent mean travel every finger must sustain after the
+    /// swipe is under way. More forgiving than `coherenceShare` so a real swipe
+    /// with slight trailing finger lag survives while a stationary palm cancels.
+    nonisolated static let sustainedCoherenceShare = 0.40
     private var pendingReleaseTime: Double?
     private var releaseTask: Task<Void, Never>?
     private var appGestureBlocker: AppGestureBlocker?
@@ -149,6 +168,9 @@ public final class EventTapTouchSource: TouchSource {
         if tracking {
             tracking = false
             activeTouches.removeAll()
+            fingerTravel.removeAll()
+            recentTravel.removeAll()
+            mtSequence = 0
             onEvent?(.cancel)
         }
         if Self.activeInstance === self {
@@ -193,7 +215,17 @@ public final class EventTapTouchSource: TouchSource {
         clearPendingRelease()
         tracking = false
         activeTouches.removeAll()
+        fingerTravel.removeAll()
+        recentTravel.removeAll()
+        mtSequence = 0
         onEvent?(event)
+    }
+
+    private func rejectIncoherent(_ reason: String) {
+        if verbose { FileHandle.standardError.write(Data("[paperi] swipe ignored: \(reason)\n".utf8)) }
+        staggered = true
+        if mtSequence != 0 { appGestureBlocker?.rejectSequence(mtSequence) }
+        finish(.cancel)
     }
 
     func processTouches(_ touches: Set<NSTouch>, at timestamp: Double) {
@@ -227,8 +259,9 @@ public final class EventTapTouchSource: TouchSource {
 
     private func trackSwipe(_ contacts: [Contact], at timestamp: Double) {
         let downIDs = contacts.filter { $0.phase != .ended && $0.phase != .cancelled }.map(\.id)
+        let previousIDs = Set(landedAt.keys)
         landedAt = Dictionary(uniqueKeysWithValues: downIDs.map { ($0, landedAt[$0] ?? timestamp) })
-        if downIDs.isEmpty { staggered = false }
+        if downIDs.isEmpty || downIDs.allSatisfy({ !previousIDs.contains($0) }) { staggered = false }
         // Once motion establishes a swipe or a resize holds it, new contacts are not
         // participants. Remember them through lifts so their cancellation or
         // continued presence cannot affect the original fingers' release.
@@ -271,6 +304,7 @@ public final class EventTapTouchSource: TouchSource {
                 clearPendingRelease()
                 activeTouches = Dictionary(uniqueKeysWithValues: down.map { ($0.id, $0.position) })
                 if !coherent { fingerTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) }) }
+                recentTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) })
                 if verbose { FileHandle.standardError.write(Data("[paperi] recovered brief finger dropout\n".utf8)) }
                 return
             }
@@ -279,35 +313,48 @@ public final class EventTapTouchSource: TouchSource {
                 finish(.cancel)
                 return
             }
-            var totalDx = 0.0
-            var totalDy = 0.0
+            let mm = 25.4 / 72
+            var totalDx = 0.0, totalDy = 0.0
+            var totalDxMM = 0.0, totalDyMM = 0.0
+            var deltasMM: [(AnyHashable, CGVector)] = []
+            deltasMM.reserveCapacity(down.count)
             var anyMoved = false
             for contact in down {
                 let previous = activeTouches[contact.id]!
                 let dx = contact.position.x - previous.x
                 let dy = contact.position.y - previous.y
+                let dxMM = dx * contact.deviceSize.width * mm
+                let dyMM = dy * contact.deviceSize.height * mm
                 totalDx += dx
                 totalDy += dy
+                totalDxMM += dxMM
+                totalDyMM += dyMM
+                deltasMM.append((contact.id, CGVector(dx: dxMM, dy: dyMM)))
                 if contact.phase == .moved || abs(dx) > 1e-5 || abs(dy) > 1e-5 { anyMoved = true }
                 activeTouches[contact.id] = contact.position
-                if !coherent, let travel = fingerTravel[contact.id] {
-                    let mm = 25.4 / 72
-                    fingerTravel[contact.id] = CGVector(dx: travel.dx + dx * contact.deviceSize.width * mm,
-                                                        dy: travel.dy + dy * contact.deviceSize.height * mm)
+            }
+            let count = Double(down.count)
+            let stepMM = hypot(totalDxMM / count, totalDyMM / count)
+            let decay = exp(-stepMM / Self.coherenceWindow)
+            let gain = stepMM > 1e-6 ? Self.coherenceWindow * (1 - decay) / stepMM : 1
+            for (id, delta) in deltasMM {
+                if !coherent, let travel = fingerTravel[id] {
+                    fingerTravel[id] = CGVector(dx: travel.dx + delta.dx, dy: travel.dy + delta.dy)
                 }
+                let prev = recentTravel[id] ?? .zero
+                recentTravel[id] = CGVector(dx: prev.dx * decay + delta.dx * gain,
+                                            dy: prev.dy * decay + delta.dy * gain)
             }
             if anyMoved {
-                var dx = totalDx / Double(down.count)
-                var dy = totalDy / Double(down.count)
+                var dx = totalDx / count
+                var dy = totalDy / count
                 if !coherent {
                     withheld.dx += dx
                     withheld.dy += dy
-                    switch Self.coherence(Array(fingerTravel.values)) {
+                    switch Self.coherence(down.map { fingerTravel[$0.id] ?? .zero }) {
                     case nil: return
                     case false?:
-                        if verbose { FileHandle.standardError.write(Data("[paperi] swipe ignored: a finger did not move with the others\n".utf8)) }
-                        staggered = true
-                        finish(.cancel)
+                        rejectIncoherent("a finger did not move with the others")
                         return
                     case true?:
                         coherent = true
@@ -315,6 +362,9 @@ public final class EventTapTouchSource: TouchSource {
                         dy = withheld.dy
                         withheld = (0, 0)
                     }
+                } else if !Self.sustainedCoherence(down.map { recentTravel[$0.id] ?? .zero }) {
+                    rejectIncoherent("a finger stopped moving with the others")
+                    return
                 }
                 swipeTravel += hypot(dx, dy)
                 if !establishedSwipe, swipeTravel >= 0.01 {
@@ -335,8 +385,10 @@ public final class EventTapTouchSource: TouchSource {
             resetSwipeOwnership()
             activeTouches = Dictionary(uniqueKeysWithValues: down.map { ($0.id, $0.position) })
             fingerTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) })
+            recentTravel = Dictionary(uniqueKeysWithValues: down.map { ($0.id, CGVector.zero) })
             coherent = false
             withheld = (0, 0)
+            mtSequence = appGestureBlocker?.currentSequence() ?? 0
             tracking = true
             if verbose { FileHandle.standardError.write(Data("[paperi] touch gesture began with \(fingers) fingers\n".utf8)) }
             onEvent?(.begin(time: timestamp))
@@ -345,19 +397,35 @@ public final class EventTapTouchSource: TouchSource {
 }
 
 extension EventTapTouchSource {
+    /// Mean vector of `travel` (millimetres) and whether every finger covered
+    /// at least `share` of that mean along its direction.
+    nonisolated private static func followsMean(_ travel: [CGVector], share: Double) -> (length: Double, followed: Bool) {
+        guard !travel.isEmpty else { return (0, false) }
+        let mean = CGVector(dx: travel.map(\.dx).reduce(0, +) / Double(travel.count),
+                            dy: travel.map(\.dy).reduce(0, +) / Double(travel.count))
+        let length = hypot(mean.dx, mean.dy)
+        guard length > 0 else { return (0, false) }
+        let followed = travel.allSatisfy {
+            ($0.dx * mean.dx + $0.dy * mean.dy) / length >= share * length
+        }
+        return (length, followed)
+    }
+
     /// Whether fingers that travelled `travel` (millimetres each) move as one
     /// swipe: `true` once every finger follows the mean motion, `false` once
     /// the mean has gone far without one of them, `nil` while undecided.
     nonisolated static func coherence(_ travel: [CGVector]) -> Bool? {
-        guard !travel.isEmpty else { return nil }
-        let mean = CGVector(dx: travel.map(\.dx).reduce(0, +) / Double(travel.count),
-                            dy: travel.map(\.dy).reduce(0, +) / Double(travel.count))
-        let length = hypot(mean.dx, mean.dy)
+        let (length, followed) = followsMean(travel, share: coherenceShare)
         guard length >= coherenceTravel else { return nil }
-        let followed = travel.allSatisfy {
-            ($0.dx * mean.dx + $0.dy * mean.dy) / length >= coherenceShare * length
-        }
         if followed { return true }
         return length >= incoherenceTravel ? false : nil
+    }
+
+    /// Whether an already-coherent swipe is still moving as one, judged on
+    /// recent distance-decayed per-finger travel. Returns `false` once recent
+    /// mean travel is substantial and a finger is no longer following along.
+    nonisolated static func sustainedCoherence(_ recent: [CGVector]) -> Bool {
+        let (length, followed) = followsMean(recent, share: sustainedCoherenceShare)
+        return length < sustainedCoherenceTravel || followed
     }
 }

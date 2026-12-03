@@ -151,6 +151,7 @@ static _Atomic int mt_device_count;
 // when its finger count last rose (`mt_rise`), in callback seconds.
 static _Atomic double mt_since[MT_MAX_DEVICES];
 static _Atomic double mt_rise[MT_MAX_DEVICES];
+static _Atomic uint64_t mt_sequence;
 
 static int mt_contacts(MTDeviceRef device, void *contacts, int count, double timestamp, int frame) {
     (void)frame;
@@ -163,7 +164,10 @@ static int mt_contacts(MTDeviceRef device, void *contacts, int count, double tim
     for (int i = 0; i < n; i++) {
         if (mt_devices[i] != device) continue;
         int previous = atomic_load(&mt_down[i]);
-        if (down > 0 && previous == 0) atomic_store(&mt_since[i], timestamp);
+        if (down > 0 && previous == 0) {
+            atomic_store(&mt_since[i], timestamp);
+            atomic_fetch_add(&mt_sequence, 1);
+        }
         if (down > previous) atomic_store(&mt_rise[i], timestamp);
         atomic_store(&mt_down[i], down);
         break;
@@ -229,4 +233,8 @@ int paperi_mt_fingers_down(void) {
     int n = atomic_load(&mt_device_count), sum = 0;
     for (int i = 0; i < n; i++) sum += atomic_load(&mt_down[i]);
     return sum;
+}
+
+uint64_t paperi_mt_sequence(void) {
+    return atomic_load(&mt_sequence);
 }
