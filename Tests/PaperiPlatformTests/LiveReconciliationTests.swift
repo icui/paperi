@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Testing
 import PaperiCore
@@ -9,6 +10,27 @@ import PaperiCore
         #expect(LiveReconciliation.shouldRecoverWindowFocus(focusedWindow: nil, hasFocusedControl: false))
         #expect(!LiveReconciliation.shouldRecoverWindowFocus(focusedWindow: 42, hasFocusedControl: false))
         #expect(!LiveReconciliation.shouldRecoverWindowFocus(focusedWindow: 42, hasFocusedControl: true))
+    }
+
+    @Test func recoverySurvivesSlowActivation() {
+        for result: AXError in [.cannotComplete, .failure, .noValue, .success] {
+            #expect(LiveReconciliation.shouldRaiseAfterPlacement(
+                target: 42, result: result, focusedWindow: nil, mouseDown: false, stillFrontmost: true))
+        }
+    }
+
+    @Test func recoveryRespectsNewWindowSelection() {
+        #expect(LiveReconciliation.shouldRaiseAfterPlacement(
+            target: 42, result: .success, focusedWindow: 42, mouseDown: false, stillFrontmost: true))
+        #expect(!LiveReconciliation.shouldRaiseAfterPlacement(
+            target: 42, result: .success, focusedWindow: 43, mouseDown: false, stillFrontmost: true))
+    }
+
+    @Test func clickOrAppSwitchCancelsRecoveryEvenOnTimeout() {
+        #expect(!LiveReconciliation.shouldRaiseAfterPlacement(
+            target: 42, result: .cannotComplete, focusedWindow: nil, mouseDown: true, stillFrontmost: true))
+        #expect(!LiveReconciliation.shouldRaiseAfterPlacement(
+            target: 42, result: .cannotComplete, focusedWindow: nil, mouseDown: false, stillFrontmost: false))
     }
 
     @Test func lateMinimizeDoesNotCancelSurvivorReflow() {

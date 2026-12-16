@@ -1016,7 +1016,8 @@ import PaperiCore
             if motionTimer != nil, let motionSpace { completedSpaces.remove(motionSpace) }
             pendingReflows.complete(spaces: completedSpaces)
             forceApply = false
-            if let wid = raiseAfterApply, let element = raisable(wid) {
+            if let wid = raiseAfterApply, let element = raisable(wid),
+               let pid = pidForWindow[wid], stillNeedsFocusRecovery(wid, pid: pid) {
                 AXUIElementPerformAction(element, kAXRaiseAction as CFString)
                 AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
                 log("raised \(wid): app activated without a focused window")
@@ -1025,6 +1026,24 @@ import PaperiCore
         }
         rememberWidths()
         lastRefreshMS = (ProcessInfo.processInfo.systemUptime - started) * 1000
+    }
+
+    /// Recheck after placement in case another window gained focus.
+    private func stillNeedsFocusRecovery(_ wid: UInt32, pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        var focused: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused)
+        let focusedID: UInt32?
+        if result == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            focusedID = paperi_window_id((focused as! AXUIElement))
+        } else {
+            focusedID = nil
+        }
+        return LiveReconciliation.shouldRaiseAfterPlacement(
+            target: wid, result: result, focusedWindow: focusedID,
+            mouseDown: NSEvent.pressedMouseButtons != 0,
+            stillFrontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)
     }
 
     /// When the window Paperi last saw focused closes and takes its whole

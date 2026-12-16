@@ -83,13 +83,22 @@ extension LiveManager {
         scheduleRefresh()
     }
 
-    /// After a jump, a parked window's sliver can lie over a visible
-    /// neighbour, since stacking follows recency, not the strip. Once the
-    /// target's app is active, its raised windows go on top and other apps'
-    /// land just under its front window. So raise the target app's
-    /// neighbours, then the target, then the other neighbours. Apps apply
-    /// raises asynchronously, so each is awaited, and the result is checked
-    /// and retried.
+    /// Raising a sibling of the front window can make it key. Restoring the
+    /// original window afterwards can override a newer click or Command-`.
+    /// Only background apps can be restacked without that focus round trip.
+    /// This leaves a trade-off for same-app neighbours. A parked window’s
+    /// edge can overlap them until the user brings them forward.
+    nonisolated static func neighbourRaises(order: [UInt32], target: UInt32, pid: pid_t,
+                                           neighbours: [UInt32], owners: [UInt32: pid_t]) -> [UInt32] {
+        guard order.first == target,
+              let parked = order.firstIndex(where: { $0 != target && !neighbours.contains($0) })
+        else { return [] }
+        return neighbours.filter { id in
+            guard let owner = owners[id], owner != pid, let index = order.firstIndex(of: id) else { return false }
+            return index > parked
+        }
+    }
+
     func raiseNeighbours(of wid: UInt32, pid: pid_t, in space: UInt64) {
         neighbourTask?.cancel()
         neighbourTask = Task { [weak self] in
@@ -105,30 +114,21 @@ extension LiveManager {
                 let strip = Set(layout.columns.flatMap(\.slots).map(\.activeMember))
                 let neighbours = layout.neighbours()
                 @MainActor func stack() -> [UInt32] { Self.frontToBack().filter(strip.contains) }
-                // In order: every neighbour above every parked window.
-                let order = stack()
-                let lowest = neighbours.compactMap { order.firstIndex(of: $0) }.max() ?? 0
-                let highestParked = order.indices.first { !neighbours.contains(order[$0]) && order[$0] != wid } ?? order.count
-                if lowest < highestParked { return }
-                @MainActor func raise(_ id: UInt32, until done: ([UInt32]) -> Bool) async {
-                    // Every await can outlive a minimize or a layout change.
-                    // Revalidate at the effect, rather than using the old strip.
-                    guard !Task.isCancelled, let element = self.raisable(id, in: space) else { return }
+                let raises = Self.neighbourRaises(order: stack(), target: wid, pid: pid,
+                                                  neighbours: neighbours, owners: self.pidForWindow)
+                if raises.isEmpty { return }
+                for id in raises {
+                    // Each await can outlive a minimize, click or app switch.
+                    guard !Task.isCancelled, self.running, !self.paused,
+                          let element = self.raisable(id, in: space),
+                          NSEvent.pressedMouseButtons == 0,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                          stack().first == wid else { return }
                     AXUIElementPerformAction(element, kAXRaiseAction as CFString)
-                    for _ in 0..<10 where !done(stack()) {
+                    for _ in 0..<10 where stack().dropFirst().first != id {
                         guard !Task.isCancelled else { return }
                         try? await Task.sleep(for: .milliseconds(10))
                     }
-                }
-                let siblings = neighbours.filter { self.pidForWindow[$0] == pid }
-                for id in siblings { await raise(id) { $0.first == id } }
-                if !siblings.isEmpty {
-                    guard !Task.isCancelled, let element = self.raisable(wid, in: space) else { return }
-                    AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    await raise(wid) { $0.first == wid }
-                }
-                for id in neighbours where self.pidForWindow[id] != pid {
-                    await raise(id) { $0.dropFirst().first == id }
                 }
             }
         }

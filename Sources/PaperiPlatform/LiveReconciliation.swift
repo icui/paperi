@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import PaperiCore
 
@@ -7,6 +8,14 @@ enum LiveReconciliation {
     /// menu bar search fields and other controls may still be accepting input.
     static func shouldRecoverWindowFocus(focusedWindow: UInt32?, hasFocusedControl: Bool) -> Bool {
         focusedWindow == nil && !hasFocusedControl
+    }
+
+    /// Slow apps can time out during activation even after their windows
+    /// are revealed. Preserve the fallback unless a newer selection wins.
+    static func shouldRaiseAfterPlacement(target: UInt32, result: AXError, focusedWindow: UInt32?,
+                                          mouseDown: Bool, stillFrontmost: Bool) -> Bool {
+        guard stillFrontmost, !mouseDown else { return false }
+        return result != .success || focusedWindow == nil || focusedWindow == target
     }
 
     /// A late minimize event for an already removed window must not stop the
