@@ -528,6 +528,19 @@ public struct LiveConfig: Codable, Equatable, Sendable {
     public func floats(bundleID: String, title: String?) -> Bool { Self.matches(float, bundleID, title) }
     public func tiles(bundleID: String, title: String?) -> Bool { Self.matches(tile, bundleID, title) }
 
+    /// Bundle IDs referenced by a `float` or `tile` rule that matches on window title.
+    public var titleRuleBundleIDs: Set<String> {
+        Set((float + tile).compactMap { rule in
+            guard let needle = rule.titleContains, !needle.isEmpty else { return nil }
+            return rule.app
+        })
+    }
+
+    /// Whether any `float` or `tile` rule inspects window titles for `bundleID`.
+    public func observesTitle(bundleID: String?) -> Bool {
+        bundleID.map(titleRuleBundleIDs.contains) ?? false
+    }
+
     private static func matches(_ rules: [FloatRule], _ bundleID: String, _ title: String?) -> Bool {
         rules.contains { rule in
             guard rule.app == bundleID else { return false }

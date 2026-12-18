@@ -97,6 +97,7 @@ public enum Diagnostics {
         let observer: AXObserver
         let source: RecorderSource
         let runID: UUID
+        let observeTitle: Bool
         weak var owner: EventRecorder?
         var windows: [(element: AXUIElement, id: UInt32)] = []
         var notifications = NotificationSubscriptions()
@@ -106,11 +107,12 @@ public enum Diagnostics {
         let finderTabAssociations = SelectionAssociations()
         let nativeTabIdentities = EvidenceIdentities()
         let nativeTabAssociations = SelectionAssociations()
-        init(observer: AXObserver, owner: EventRecorder, runID: UUID) {
+        init(observer: AXObserver, owner: EventRecorder, runID: UUID, observeTitle: Bool) {
             self.observer = observer
             self.source = RecorderSource(AXObserverGetRunLoopSource(observer))
             self.owner = owner
             self.runID = runID
+            self.observeTitle = observeTitle
         }
     }
     private final class WorkspaceObservation {
@@ -130,6 +132,7 @@ public enum Diagnostics {
     private let bundleIDs: Set<String>?
     private let filter: (@MainActor (NSRunningApplication) -> Bool)?
     private let observeWorkspaceEvents: Bool
+    private let observeTitleChanges: (@MainActor (pid_t) -> Bool)?
 
     public convenience init(bundleIDs: Set<String>? = nil, observeWorkspaceEvents: Bool = true) {
         self.init(workspaceCenter: NSWorkspace.shared.notificationCenter,
@@ -144,6 +147,7 @@ public enum Diagnostics {
          bundleIDs: Set<String>? = nil,
          filter: (@MainActor (NSRunningApplication) -> Bool)? = nil,
          observeWorkspaceEvents: Bool = true,
+         observeTitleChanges: (@MainActor (pid_t) -> Bool)? = nil,
          emit: @escaping ([String: Any]) -> Void) {
         self.workspaceCenter = workspaceCenter
         self.runningApplications = runningApplications
@@ -151,6 +155,7 @@ public enum Diagnostics {
         self.bundleIDs = bundleIDs
         self.filter = filter
         self.observeWorkspaceEvents = observeWorkspaceEvents
+        self.observeTitleChanges = observeTitleChanges
     }
     public func start() {
         guard !running else { return }
@@ -302,7 +307,8 @@ public enum Diagnostics {
             report(result, pid: pid, notification: "AXObserverCreate")
             return
         }
-        observers[pid] = Subscription(observer: observer, owner: self, runID: runID)
+        observers[pid] = Subscription(observer: observer, owner: self, runID: runID,
+                                      observeTitle: observeTitleChanges?(pid) ?? true)
         reconcile(pid)
     }
 
@@ -361,6 +367,17 @@ public enum Diagnostics {
         }
     }
 
+    func observesTitleChanges(for pid: pid_t) -> Bool {
+        observers[pid]?.observeTitle ?? (observeTitleChanges?(pid) ?? true)
+    }
+
+    static func windowNotifications(includeTitle: Bool) -> [String] {
+        var names = [kAXUIElementDestroyedNotification, kAXMovedNotification, kAXResizedNotification,
+                     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification]
+        if includeTitle { names.append(kAXTitleChangedNotification) }
+        return names
+    }
+
     private func attachWindow(_ window: AXUIElement, pid: pid_t) {
         guard let subscription = observers[pid] else { return }
         AXUIElementSetMessagingTimeout(window, 0.15)
@@ -371,8 +388,7 @@ public enum Diagnostics {
         } else {
             subscription.windows.append((window, paperi_window_id(window)))
         }
-        for name in [kAXUIElementDestroyedNotification, kAXMovedNotification, kAXResizedNotification,
-                     kAXTitleChangedNotification, kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification] {
+        for name in Self.windowNotifications(includeTitle: subscription.observeTitle) {
             subscribe(subscription.observer, element: window, name: name, pid: pid)
         }
     }

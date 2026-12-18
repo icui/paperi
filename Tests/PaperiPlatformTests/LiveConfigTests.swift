@@ -331,4 +331,30 @@ struct LiveConfigTests {
         only.include = ["com.example.agent"]
         #expect(only.manages(bundleID: "com.example.agent", regular: false))
     }
+
+    @Test func observesTitleOnlyForAppsWithTitleRules() {
+        let empty = LiveConfig()
+        #expect(empty.titleRuleBundleIDs.isEmpty)
+        #expect(!empty.observesTitle(bundleID: "com.apple.Terminal"))
+
+        let config = LiveConfig(
+            float: [
+                .init(app: "com.apple.calculator"),
+                .init(app: "com.apple.finder", titleContains: "Info"),
+                .init(app: "com.apple.TextEdit", titleContains: "")
+            ],
+            tile: [
+                .init(app: "com.apple.systempreferences"),
+                .init(app: "com.mitchellh.ghostty", titleContains: "Floating")
+            ]
+        )
+        #expect(config.titleRuleBundleIDs == ["com.apple.finder", "com.mitchellh.ghostty"])
+        #expect(config.observesTitle(bundleID: "com.apple.finder"))
+        #expect(config.observesTitle(bundleID: "com.mitchellh.ghostty"))
+        #expect(!config.observesTitle(bundleID: "com.apple.calculator"))
+        #expect(!config.observesTitle(bundleID: "com.apple.TextEdit"))
+        #expect(!config.observesTitle(bundleID: "com.apple.systempreferences"))
+        #expect(!config.observesTitle(bundleID: "com.apple.Terminal"))
+        #expect(!config.observesTitle(bundleID: nil))
+    }
 }

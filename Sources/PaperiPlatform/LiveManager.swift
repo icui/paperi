@@ -174,11 +174,7 @@ import PaperiCore
         closeFocus = nil; responsiveness = AppResponsiveness(); forceApply = true
         knownWindows = nil; newWindows.removeAll(); autoStackSettling.removeAll(); frameConstraints = FrameConstraints()
         coordinator = DisplaySpaceCoordinator(ownerPIDs: [], displays: topologies())
-        recorder = EventRecorder(workspaceCenter: NSWorkspace.shared.notificationCenter,
-                                 runningApplications: { NSWorkspace.shared.runningApplications },
-                                 filter: { [config = options.config] app in Self.considered(app, config: config) },
-                                 observeWorkspaceEvents: true,
-                                 emit: { [weak self] event in self?.receive(event) })
+        recorder = makeRecorder()
         recorder.start()
         let center = NSWorkspace.shared.notificationCenter
         workspaceTokens.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -453,6 +449,20 @@ import PaperiCore
         scheduleRefresh()
     }
 
+    func makeRecorder() -> EventRecorder {
+        let titleApps = options.config.titleRuleBundleIDs
+        return EventRecorder(workspaceCenter: NSWorkspace.shared.notificationCenter,
+                             runningApplications: { NSWorkspace.shared.runningApplications },
+                             filter: { [config = options.config] app in Self.considered(app, config: config) },
+                             observeWorkspaceEvents: true,
+                             observeTitleChanges: { pid in
+                                 guard !titleApps.isEmpty,
+                                       let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+                                 return titleApps.contains(bundleID)
+                             },
+                             emit: { [weak self] event in self?.receive(event) })
+    }
+
     func activeSpaceChanged() {
         windowIndicators.hide()
         cancelMotion(); motionFrames.removeAll()
@@ -640,8 +650,8 @@ import PaperiCore
                 fullscreen: fullscreen,
                 minimized: Diagnostics.attribute(ref, kAXMinimizedAttribute) as? Bool,
                 level: levels[wid], hasFullScreenButton: fullScreenButton)
-            let title = (options.config.float.isEmpty && options.config.tile.isEmpty) ? nil
-                : Diagnostics.attribute(ref, kAXTitleAttribute) as? String
+            let title = options.config.observesTitle(bundleID: bundleID)
+                ? Diagnostics.attribute(ref, kAXTitleAttribute) as? String : nil
             let ruleFloat = !options.config.float.isEmpty && options.config.floats(bundleID: bundleID, title: title)
             let ruleTile = !options.config.tile.isEmpty && options.config.tiles(bundleID: bundleID, title: title)
             let classification = WindowPolicy.classify(facts, userFloating: ruleFloat || userFloating.contains(wid),

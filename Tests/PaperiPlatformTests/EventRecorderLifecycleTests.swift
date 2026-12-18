@@ -141,6 +141,42 @@ import Testing
         recorder.stop()
     }
 
+    @Test func windowNotificationsExcludeTitleUnlessRequested() {
+        let withoutTitle = EventRecorder.windowNotifications(includeTitle: false)
+        #expect(!withoutTitle.contains(kAXTitleChangedNotification))
+        #expect(withoutTitle.contains(kAXUIElementDestroyedNotification))
+        #expect(withoutTitle.contains(kAXMovedNotification))
+        #expect(withoutTitle.contains(kAXResizedNotification))
+        #expect(withoutTitle.contains(kAXWindowMiniaturizedNotification))
+        #expect(withoutTitle.contains(kAXWindowDeminiaturizedNotification))
+
+        let withTitle = EventRecorder.windowNotifications(includeTitle: true)
+        #expect(withTitle.contains(kAXTitleChangedNotification))
+        #expect(withTitle.count == withoutTitle.count + 1)
+    }
+
+    @Test func liveManagerWiresTitleChangeFilterToRecorder() {
+        let defaultRecorder = EventRecorder(workspaceCenter: NotificationCenter(),
+                                            runningApplications: { [] }, emit: { _ in })
+        #expect(defaultRecorder.observesTitleChanges(for: NSRunningApplication.current.processIdentifier))
+
+        let target = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier != nil }
+        let pid = target?.processIdentifier ?? NSRunningApplication.current.processIdentifier
+
+        let withoutRules = LiveManager(options: .init(config: LiveConfig())).makeRecorder()
+        #expect(!withoutRules.observesTitleChanges(for: pid))
+
+        if let target, let bundleID = target.bundleIdentifier {
+            let appOnly = LiveManager(options: .init(config: LiveConfig(float: [.init(app: bundleID)]))).makeRecorder()
+            #expect(!appOnly.observesTitleChanges(for: pid))
+
+            let withTitleRule = LiveManager(options: .init(config: LiveConfig(
+                float: [.init(app: bundleID, titleContains: "Inspector")]
+            ))).makeRecorder()
+            #expect(withTitleRule.observesTitleChanges(for: pid))
+        }
+    }
+
     private func post(_ name: Notification.Name, to center: NotificationCenter) {
         center.post(name: name, object: nil,
                     userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current])
