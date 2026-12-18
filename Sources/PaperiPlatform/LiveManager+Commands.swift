@@ -306,7 +306,9 @@ extension LiveManager {
         for row in CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [] {
             if let id = row[kCGWindowNumber as String] as? UInt32 { levels[id] = row[kCGWindowLayer as String] as? Int ?? 0 }
         }
-        let rows = appsToSurvey(allowlistedApps()).filter { !$0.isHidden }.flatMap { survey($0, levels: levels) ?? [] }
+        let onScreen = onScreenOwners()
+        let apps = allowlistedApps(onScreen: onScreen, front: NSWorkspace.shared.frontmostApplication)
+        let rows = appsToSurvey(apps, onScreen: onScreen).filter { !$0.isHidden }.flatMap { survey($0, levels: levels) ?? [] }
         for row in rows { references[row.windowID] = row.element; pidForWindow[row.windowID] = row.pid }
         return Dictionary(rows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
     }
@@ -365,7 +367,7 @@ extension LiveManager {
             if let id = row[kCGWindowNumber as String] as? UInt32 { levels[id] = row[kCGWindowLayer as String] as? Int ?? 0 }
         }
         var apps: [[String: Any]] = []
-        for app in probe.appsToSurvey(considered) {
+        for app in probe.appsToSurvey(considered, onScreen: probe.onScreenOwners()) {
             let strictTabs = config.usesStrictTabDetection(bundleID: app.bundleIdentifier)
             let evidence = (recorder.tabEvidence(processID: app.processIdentifier, strict: strictTabs)["applications"]
                 as? [[String: Any]])?.first ?? [:]

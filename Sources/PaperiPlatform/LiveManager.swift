@@ -330,7 +330,7 @@ import PaperiCore
                 return .restored
             }
             guard let element = lookup(entry.windowID, entry.pid) else {
-                return .failed("AX window lookup unavailable")
+                return .failed(Self.lookupUnavailable)
             }
             AXUIElementSetMessagingTimeout(element, 0.2)
             let errors = writeErrors(frame, to: element)
@@ -342,8 +342,31 @@ import PaperiCore
         }
     }
 
+    static let lookupUnavailable = "AX window lookup unavailable"
+
     func restoreStaleJournal() throws {
         let result = Self.restore(journalURL: options.journalURL)
+        try finishStartupRecovery(result)
+    }
+
+    func finishStartupRecovery(_ result: [String: Any]) throws {
+        // An off-Space or hidden window may still exist without an AX
+        // reference. Keep its original frame through later journal writes
+        // and retry at shutdown. Never bypass write or persistence errors.
+        if result["journal"] as? String == "retained",
+           let failures = result["failures"] as? [[String: Any]], !failures.isEmpty,
+           failures.allSatisfy({ $0["reason"] as? String == Self.lookupUnavailable }) {
+            let pending = try JSONDecoder().decode([RestoreEntry].self, from: Data(contentsOf: options.journalURL))
+            let ids = failures.compactMap { $0["windowID"] as? UInt32 }
+            if ids.count == failures.count, Set(ids).count == ids.count,
+               pending.map(\.windowID) == ids, pending.allSatisfy({ $0.rect != nil }) {
+                for entry in pending {
+                    if let frame = entry.rect { journal[entry.windowID] = (entry.pid, frame) }
+                }
+                log("deferred restoration for inaccessible windows \(ids)")
+                return
+            }
+        }
         guard ["absent", "removed"].contains(result["journal"] as? String ?? "") else {
             throw NSError(domain: "Paperi.Restoration", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Window recovery remains unresolved: \(result). Retry paperi restore before starting management."])
@@ -530,8 +553,15 @@ import PaperiCore
             config.manages(bundleID: app.bundleIdentifier, regular: app.activationPolicy == .regular)
     }
 
-    func allowlistedApps() -> [NSRunningApplication] {
-        NSWorkspace.shared.runningApplications.filter { Self.considered($0, config: options.config) }
+    func allowlistedApps(onScreen: Set<pid_t>, front: NSRunningApplication?) -> [NSRunningApplication] {
+        // Reading termination, activation policy and bundle ID can each block
+        // on LaunchServices. Filter by PID before fetching those properties.
+        // Keep offscreen owners for destruction, hide and minimize tracking.
+        var candidates = onScreen.union(pidForWindow.values)
+        if let front { candidates.insert(front.processIdentifier) }
+        return NSWorkspace.shared.runningApplications.filter {
+            candidates.contains($0.processIdentifier) && Self.considered($0, config: options.config)
+        }
     }
 
     /// Apps worth an AX survey this pass: those with a normal-level window on
@@ -543,12 +573,16 @@ import PaperiCore
         Set(minimizes.pendingWindows(now: now).compactMap { pidForWindow[$0] })
     }
 
-    func appsToSurvey(_ apps: [NSRunningApplication]) -> [NSRunningApplication] {
+    func onScreenOwners() -> Set<pid_t> {
         let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var onScreen: Set<pid_t> = []
         for row in rows where (row[kCGWindowLayer as String] as? Int ?? -1) == 0 {
             if let pid = row[kCGWindowOwnerPID as String] as? pid_t { onScreen.insert(pid) }
         }
+        return onScreen
+    }
+
+    func appsToSurvey(_ apps: [NSRunningApplication], onScreen: Set<pid_t>) -> [NSRunningApplication] {
         let managedOwners = Set(coordinator.spaceForWindow.keys.compactMap { pidForWindow[$0] })
         let now = ProcessInfo.processInfo.systemUptime
         let minimizing = minimizingOwners(now: now)
@@ -644,7 +678,8 @@ import PaperiCore
         if motionActive { return }
         minimizes.expire(now: ProcessInfo.processInfo.systemUptime)
         motionFrames.removeAll()
-        if animateCachedFocus() { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        if animateCachedFocus(front: front) { return }
         // Side-by-side displays are unsupported (the app pauses moments later);
         // no pass may run in between and push a window onto the other display.
         guard DisplayArrangement.currentProblem() == nil else { return }
@@ -667,7 +702,12 @@ import PaperiCore
             if let id = row[kCGWindowNumber as String] as? UInt32 { levels[id] = row[kCGWindowLayer as String] as? Int ?? 0 }
         }
         noteNewWindows(Set(levels.keys), now: started)
-        let apps = allowlistedApps()
+        let ownersStart = ProcessInfo.processInfo.systemUptime
+        let onScreen = onScreenOwners()
+        let lookupStart = ProcessInfo.processInfo.systemUptime
+        let apps = allowlistedApps(onScreen: onScreen, front: front)
+        phaseMS["appLookup"] = (ProcessInfo.processInfo.systemUptime - lookupStart) * 1000
+        phaseMS["onScreenOwners"] = (lookupStart - ownersStart) * 1000
         let livePIDs = Set(apps.map(\.processIdentifier))
         for app in apps { coordinator.addOwner(app.processIdentifier) }
         minimizes.retain { pidForWindow[$0].map(livePIDs.contains) == true }
@@ -688,6 +728,7 @@ import PaperiCore
             closeFocus = (closeTarget, ProcessInfo.processInfo.systemUptime + 0.8)
             log("focus after close: \(closeTarget)")
         }
+        pruneWindowCache(levels: levels, livePIDs: livePIDs)
         preferredWidth = preferredWidth.filter { levels[$0.key] != nil }
         fullScreenCapable = fullScreenCapable.filter { levels[$0] != nil }
 
@@ -695,7 +736,7 @@ import PaperiCore
         // 2. Survey allowlisted apps.
         var surveys: [pid_t: [Survey]] = [:]
         let minimizingOwners = minimizingOwners(now: discoveryStart)
-        for app in appsToSurvey(apps) where !app.isHidden {
+        for app in appsToSurvey(apps, onScreen: onScreen) where !app.isHidden {
             if let rows = survey(app, levels: levels) { surveys[app.processIdentifier] = rows }
         }
         for app in apps where app.isHidden {
@@ -833,7 +874,6 @@ import PaperiCore
         // the read would time out, and the fallback below would pick the
         // sibling it keeps behind, overriding `focusAfterClose`. Other slow
         // apps keep the fallback (see STATUS: activation without a click).
-        let front = NSWorkspace.shared.frontmostApplication
         let frontUnanswered = front.map { minimizingOwners.contains($0.processIdentifier) } == true
         var focusedWindow: UInt32?
         var hasFocusedControl = false
@@ -1086,6 +1126,16 @@ import PaperiCore
         }
     }
 
+    func pruneWindowCache(levels: [UInt32: Int], livePIDs: Set<pid_t>) {
+        // Surveys also cache floating windows and transient panels. These
+        // never pass through removeMembers when they disappear.
+        for (wid, pid) in pidForWindow where coordinator.spaceForWindow[wid] == nil &&
+            !minimizes.contains(wid) && (levels[wid] == nil || !livePIDs.contains(pid)) {
+            references.removeValue(forKey: wid)
+            pidForWindow.removeValue(forKey: wid)
+        }
+    }
+
     /// Records windows that appeared since the previous pass. Entries expire
     /// if the window has not been admitted within a few seconds (e.g. it
     /// stayed floating), so a later tile does not stack it.
@@ -1152,6 +1202,7 @@ import PaperiCore
         }
         for wid in gone {
             minimizes.forget(wid)
+            displaced.removeValue(forKey: wid)
             references.removeValue(forKey: wid); pidForWindow.removeValue(forKey: wid)
             expected.removeValue(forKey: wid); preferredWidth.removeValue(forKey: wid); frameConstraints.forget(wid)
             if journal.removeValue(forKey: wid) != nil { persistJournal() }
@@ -1339,7 +1390,7 @@ import PaperiCore
     // MARK: journal
 
     func remember(_ wid: UInt32, pid: pid_t, frame: Rect?) {
-        guard let frame, frame.isValid, journal[wid] == nil else { return }
+        guard let frame, frame.isValid, journal[wid]?.pid != pid else { return }
         journal[wid] = (pid, frame)
         persistJournal()
     }

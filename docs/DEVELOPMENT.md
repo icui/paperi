@@ -189,7 +189,9 @@ for an explicit retry. Reports include `restoreFailed`, per-window `failures`, a
 the journal disposition. Missing journals are distinct from unreadable or invalid
 ones; invalid input is preserved without applying any entries.
 
-Startup refuses to replace an unresolved recovery journal. Retry `paperi restore`
+When only AX window lookup fails, startup carries the saved frames into the live
+journal and retries restoration on stop. Other unresolved errors still block
+startup. Retry `paperi restore`
 after the affected app responds or its window becomes accessible. If recovery is
 no longer wanted, deliberately move the journal out of the way before restarting.
 No automatic retry loop runs. Geometry confirmation is an immediate read with a

@@ -20,13 +20,13 @@ extension LiveManager {
     /// Reveal an existing representative before the expensive all-app survey.
     /// WindowServer supplies current frames; unknown windows still take the full
     /// reconciliation path. A normal refresh follows animation completion.
-    func animateCachedFocus() -> Bool {
+    func animateCachedFocus(front: NSRunningApplication?) -> Bool {
         // A pending close must go through the full pass so the gap is removed.
         guard !forceApply, ProcessInfo.processInfo.systemUptime >= forceUntil, destroyedNotified.isEmpty, closeFocus == nil,
               NSEvent.pressedMouseButtons == 0, drag == nil,
               (options.config.focusScrollDuration ?? 0.22) > 0,
               DisplayArrangement.currentProblem() == nil,
-              let front = NSWorkspace.shared.frontmostApplication else { return false }
+              let front else { return false }
         let application = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.02)
         guard let value = Diagnostics.attribute(application, kAXFocusedWindowAttribute),

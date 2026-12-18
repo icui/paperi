@@ -65,6 +65,26 @@ struct LiveRestorationTests {
         #expect(result["journal"] as? String == "removed")
     }
 
+    @MainActor @Test func inaccessibleWindowSurvivesStartupAndLaterJournalWrites() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let manager = LiveManager(options: .init(journalURL: url))
+        let failed = LiveRestoration.run(entries: [entry(1)], url: url) { _, _ in .failed("AX write failed") }
+        #expect(throws: (any Error).self) { try manager.finishStartupRecovery(failed) }
+        let deferred = LiveRestoration.run(entries: [entry(1)], url: url) { _, _ in
+            .failed(LiveManager.lookupUnavailable)
+        }
+        try manager.finishStartupRecovery(deferred)
+        let other = Rect(x: 100, y: 100, width: 500, height: 500)
+        manager.remember(1, pid: 42, frame: other)
+        manager.remember(2, pid: 43, frame: other)
+        let saved = try JSONDecoder().decode([RestoreEntry].self, from: Data(contentsOf: url))
+        #expect(saved.count == 2)
+        #expect(saved.first { $0.windowID == 1 }?.rect == entry(1).rect)
+        manager.remember(1, pid: 44, frame: other)
+        #expect(manager.journal[1]?.frame == other)
+    }
+
     @Test func failedJournalWriteIsReported() {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             .appendingPathComponent("missing/restore.json")
