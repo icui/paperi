@@ -254,6 +254,8 @@ import PaperiCore
         }
         guard running else { return ["stopped": false] }
         cancelMotion(); motionFrames.removeAll()
+        snapshotWarmTask?.cancel(); snapshotWarmTask = nil
+        snapshotCache.clear()
         touchSource?.stop(); touchSource = nil
         slotSwipe?.cancel(); slotSwipe = nil
         running = false
@@ -1256,6 +1258,8 @@ import PaperiCore
 
     var swipe: Swipe?
     var swipeTask: Task<Void, Never>?
+    let snapshotCache = SnapshotCache()
+    var snapshotWarmTask: Task<Void, Never>?
     var neighbourTask: Task<Void, Never>?
     /// A Space being switched to from the tray, until the deadline: the
     /// first refresh with it active animates any remaining placement.

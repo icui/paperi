@@ -40,6 +40,12 @@ import PaperiCore
     private(set) var capturePhases: [String: Any] = [:]
     private var captureLaunch = 0.0
     private var windowTimings: [[String: Any]] = []
+    private var cache: SnapshotCache?
+    private var stripIDs: Set<UInt32> = []
+    /// The app in front when the images were taken; a capture made after that
+    /// changes shows a different active state from its cache key.
+    private var frontPID: pid_t?
+    private var cachingStopped = false
     nonisolated private static func ms(_ since: Double) -> Double {
         ((ProcessInfo.processInfo.systemUptime - since) * 10000).rounded() / 10
     }
@@ -76,89 +82,160 @@ import PaperiCore
         })
     }
 
+    /// The on-screen windows a capture depends on, from one WindowServer query.
+    private struct Scene {
+        /// Requested windows, front to back.
+        var order: [UInt32] = []
+        var frames: [UInt32: CGRect] = [:]
+        /// The frontmost app's frontmost requested window; only it gets
+        /// macOS's larger active shadow.
+        var key: UInt32?
+        /// Everything the backdrop shows, front to back.
+        var areas: [SnapshotCache.Area] = []
+    }
+
+    private static func scene(_ ids: Set<UInt32>, strip: Set<UInt32>, screen: CGRect, frontPID: pid_t?) -> Scene {
+        var scene = Scene()
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for row in rows {
+            guard let id = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { continue }
+            if ids.contains(id) {
+                scene.order.append(id)
+                scene.frames[id] = frame
+                if scene.key == nil, (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == frontPID { scene.key = id }
+            } else if !strip.contains(id), !fading.contains(id), frame.intersects(screen),
+                      ((row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0) <= level.rawValue,
+                      ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 {
+                scene.areas.append(.init(id: id, frame: frame))
+            }
+        }
+        return scene
+    }
+
+    /// The screen showing the middle of `canvas`, and its frame in top-left coordinates.
+    private static func screen(for canvas: Rect, mainHeight: Double) -> (screen: NSScreen, frame: CGRect, id: UInt32)? {
+        for screen in NSScreen.screens {
+            let ax = CGRect(x: screen.frame.minX, y: mainHeight - screen.frame.maxY,
+                            width: screen.frame.width, height: screen.frame.height)
+            if ax.contains(CGPoint(x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height / 2)),
+               let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                return (screen, ax, id)
+            }
+        }
+        return nil
+    }
+
+    private func cacheKey(_ frame: CGRect, active: Bool, scale: Double) -> SnapshotCache.Key {
+        .init(width: frame.width, height: frame.height, active: active, style: snapshotStyle, scale: scale,
+              appearance: NSApplication.shared.effectiveAppearance.name.rawValue)
+    }
+
     /// `windowList`: a listing already under way (from `listWindows()`);
-    /// nil lists now.
+    /// nil lists now. Images still valid in `cache` are used as they are, and
+    /// only the others are captured before the overlay is ready. With everything
+    /// cached, nothing is awaited. `warm` replaces old images after the landing.
     func prepare(windows ids: Set<UInt32>, excluding stripIDs: Set<UInt32> = [], canvas: Rect,
-                 windowList: WindowList? = nil) async throws {
+                 windowList: WindowList? = nil, cache: SnapshotCache? = nil) async throws {
         self.canvas = canvas
+        self.cache = cache
+        self.stripIDs = stripIDs.union(ids)
         let began = ProcessInfo.processInfo.systemUptime
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw Failure.permission }
         capturePhases = ["permissionMS": Self.ms(began)]
         windowTimings = []
-        let waited = ProcessInfo.processInfo.systemUptime
-        let list = windowList ?? Self.listWindows()
-        // A cancelled swipe lets the listing finish (~11 ms, off the main
-        // thread); the check below drops its result.
-        let (content, listMS) = try await list.task.value
-        capturePhases["contentMS"] = listMS
-        // How much of the listing the caller's head start did not hide.
-        capturePhases["contentWaitMS"] = Self.ms(waited)
-        capturePhases["contentWindows"] = content.windows.count
-        try Task.checkCancellation()
         mainHeight = Double(NSScreen.screens.first?.frame.height ?? 0)
-        guard let screen = NSScreen.screens.first(where: { screen in
-            let ax = CGRect(x: screen.frame.minX, y: mainHeight - screen.frame.maxY,
-                            width: screen.frame.width, height: screen.frame.height)
-            return ax.contains(CGPoint(x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height / 2))
-        }), let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
-              let display = content.displays.first(where: { $0.displayID == id }) else { throw Failure.display }
-        let windows = content.windows.filter { ids.contains($0.windowID) }
-        let stripWindows = content.windows.filter { stripIDs.union(ids).contains($0.windowID) }
-        guard windows.count == ids.count else { throw Failure.missingWindow }
+        guard let located = Self.screen(for: canvas, mainHeight: mainHeight) else { throw Failure.display }
+        let screen = located.screen, scale = screen.backingScaleFactor
         screenFrame = screen.frame
         self.screen = screen
-        let scale = screen.backingScaleFactor
         let root = CALayer()
         root.frame = CGRect(origin: .zero, size: screen.frame.size)
         root.masksToBounds = true
         root.actions = Self.noActions
-        // Submit all screenshots together. Serial capture adds one display-frame
-        // wait per window, leaving short swipes invisible until finger release.
-        let fadingOverlays = content.windows.filter { Self.fading.contains($0.windowID) }
-        // Windows above the overlay's level (Dock, menu bar, ...) keep drawing
-        // live on top of it. Left in the capture, their translucent material
-        // would blur a picture of itself: a doubled, stale Dock background.
-        let above = content.windows.filter { $0.windowLayer > Self.level.rawValue }
-        captureLaunch = ProcessInfo.processInfo.systemUptime
-        capturePhases["setupMS"] = Self.ms(waited) - (capturePhases["contentWaitMS"] as? Double ?? 0)
         // Bounds as of now, not as of the listing: `LiveManager.beginSwipe`
         // starts the list before surveying the strip, and a window that
         // moved meanwhile would otherwise start its image at the old place.
-        let current = Self.currentFrames(ids)
-        capturePhases["currentFramesMS"] = Self.ms(captureLaunch)
-        func frame(_ item: SCWindow) -> CGRect { current[item.windowID] ?? item.frame }
-        capturePhases["listFrameDrift"] = windows.map { item in
-            let now = frame(item), listed = item.frame
-            return max(abs(now.minX - listed.minX), abs(now.minY - listed.minY),
-                       abs(now.width - listed.width), abs(now.height - listed.height))
-        }.max() ?? 0
-        let background = Task {
-            let image = try await self.capture(SCContentFilter(display: display, excludingWindows: stripWindows + fadingOverlays + above),
-                                               scale: scale)
-            self.capturePhases["backgroundMS"] = Self.ms(self.captureLaunch)
-            self.capturePhases["backgroundPixels"] = image.width * image.height
-            return image
+        let surveying = ProcessInfo.processInfo.systemUptime
+        frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let scene = Self.scene(ids, strip: self.stripIDs, screen: located.frame, frontPID: frontPID)
+        capturePhases["currentFramesMS"] = Self.ms(surveying)
+        guard scene.frames.count == ids.count else { throw Failure.missingWindow }
+        let backdropKey = SnapshotCache.BackdropKey(display: located.id, scale: scale,
+            appearance: NSApplication.shared.effectiveAppearance.name.rawValue, areas: scene.areas)
+        var keys: [UInt32: SnapshotCache.Key] = [:]
+        var reused: [UInt32: WindowSnapshot] = [:]
+        for (id, frame) in scene.frames {
+            let key = cacheKey(frame, active: id == scene.key, scale: scale)
+            keys[id] = key
+            reused[id] = cache?.window(id, key: key)?.snapshot
         }
-        let windowCaptures = windows.reversed().map { item in
-            (item, Task { try await self.captureWindow(item, frame: frame(item), scale: scale) })
-        }
+        let cachedBackdrop = cache?.backdrop(key: backdropKey)
+        textureBytes = reused.values.reduce(cachedBackdrop.map { $0.image.bytesPerRow * $0.image.height } ?? 0) { $0 + $1.bytes }
+        guard textureBytes <= Self.byteBudget else { throw Failure.memoryBudget }
+        capturePhases["cachedWindows"] = reused.count
+        capturePhases["cachedBackground"] = cachedBackdrop != nil
+
+        let missing = ids.subtracting(reused.keys)
+        var background: Task<CGImage, Error>?
+        var windowCaptures: [UInt32: Task<WindowSnapshot, Error>] = [:]
         defer {
-            background.cancel()
-            for (_, task) in windowCaptures { task.cancel() }
+            background?.cancel()
+            for task in windowCaptures.values { task.cancel() }
         }
-        root.contents = try await background.value
+        captureLaunch = ProcessInfo.processInfo.systemUptime
+        if !missing.isEmpty || cachedBackdrop == nil {
+            let list = windowList ?? Self.listWindows()
+            // A cancelled swipe lets the listing finish (~11 ms, off the main
+            // thread); the check below drops its result.
+            let (content, listMS) = try await list.task.value
+            capturePhases["contentMS"] = listMS
+            // How much of the listing the caller's head start did not hide.
+            capturePhases["contentWaitMS"] = Self.ms(captureLaunch)
+            capturePhases["contentWindows"] = content.windows.count
+            try Task.checkCancellation()
+            let windows = content.windows.filter { missing.contains($0.windowID) }
+            guard windows.count == missing.count else { throw Failure.missingWindow }
+            captureLaunch = ProcessInfo.processInfo.systemUptime
+            // Submit all screenshots together. Serial capture adds one display-frame
+            // wait per window, leaving short swipes invisible until finger release.
+            if cachedBackdrop == nil {
+                guard let display = content.displays.first(where: { $0.displayID == located.id }) else { throw Failure.display }
+                let filter = backdropFilter(display: display, windows: content.windows)
+                background = Task {
+                    let image = try await self.capture(filter, scale: scale)
+                    self.capturePhases["backgroundMS"] = Self.ms(self.captureLaunch)
+                    self.capturePhases["backgroundPixels"] = image.width * image.height
+                    return image
+                }
+            }
+            for item in windows.reversed() {
+                let frame = scene.frames[item.windowID] ?? item.frame
+                windowCaptures[item.windowID] = Task { try await self.captureWindow(item, frame: frame, scale: scale) }
+            }
+        }
+        let launched = captureLaunch
+        if let cachedBackdrop {
+            root.contents = cachedBackdrop.image
+        } else if let image = try await background?.value {
+            root.contents = image
+            cache?.store(backdrop: image, key: backdropKey, takenAt: launched)
+        }
         root.contentsScale = scale
         try Task.checkCancellation()
-        // The key window is the frontmost app's frontmost window; only it gets
-        // macOS's larger active shadow.
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let key = windows.first { $0.owningApplication?.processID == frontPID }?.windowID
         var composeMS = 0.0
-        // ScreenCaptureKit's list is front to back; compose back to front.
-        for (item, task) in windowCaptures {
-            let bounds = frame(item)
+        // The scene is front to back; compose back to front.
+        for id in scene.order.reversed() {
+            guard let bounds = scene.frames[id] else { continue }
             let frame = Rect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height)
-            let snapshot = try await task.value
+            let snapshot: WindowSnapshot
+            if let cached = reused[id] {
+                snapshot = cached
+            } else if let task = windowCaptures[id] {
+                snapshot = try await task.value
+                if let key = keys[id], frontmostUnchanged { cache?.store(snapshot, window: id, key: key, takenAt: launched) }
+            } else { throw Failure.missingWindow }
             try Task.checkCancellation()
             let composing = ProcessInfo.processInfo.systemUptime
             defer { composeMS += Self.ms(composing) }
@@ -166,10 +243,10 @@ import PaperiCore
             layer.actions = Self.noActions
             layer.frame = local(frame)
             layer.zPosition = depth(frame)
-            Self.install(snapshot, on: layer, scale: scale, active: item.windowID == key)
+            Self.install(snapshot, on: layer, scale: scale, active: id == scene.key)
             root.addSublayer(layer)
-            layers[item.windowID] = layer
-            captured[item.windowID] = frame
+            layers[id] = layer
+            captured[id] = frame
         }
         capturePhases["allCapturedMS"] = Self.ms(captureLaunch)
         capturePhases["composeMS"] = composeMS
@@ -193,6 +270,77 @@ import PaperiCore
         applyIndicatorOnly()
         capturePhases["overlayWindowMS"] = Self.ms(windowCreation)
         captureMS = (ProcessInfo.processInfo.systemUptime - began) * 1000
+    }
+
+    private static let byteBudget = 256 * 1024 * 1024
+
+    private var frontmostUnchanged: Bool {
+        !cachingStopped && NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID
+    }
+
+    /// The display without the strip and fading overlays.
+    /// Windows above the overlay's level (Dock, menu bar, ...) keep drawing
+    /// live on top of it. Left in the capture, their translucent material
+    /// would blur a picture of itself: a doubled, stale Dock background.
+    private func backdropFilter(display: SCDisplay, windows: [SCWindow]) -> SCContentFilter {
+        SCContentFilter(display: display, excludingWindows: windows.filter {
+            stripIDs.contains($0.windowID) || Self.fading.contains($0.windowID)
+                || $0.windowLayer > Self.level.rawValue
+        })
+    }
+
+    /// The release changes which window is active. Captures from here on may
+    /// not match the active state in their cache key, so they are not kept.
+    func stopCaching() { cachingStopped = true }
+
+    /// Captures those of `ids`, and the backdrop, that `cache` lacks or took
+    /// before `cutoff`, without showing anything, so the next swipe starts
+    /// from recent images. One at a time, the active window first; stops when
+    /// the task is cancelled, leaving the older images usable.
+    func warm(_ cache: SnapshotCache, windows ids: Set<UInt32>, excluding strip: Set<UInt32>, canvas: Rect,
+              takenBefore cutoff: Double) async {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        stripIDs = strip.union(ids)
+        mainHeight = Double(NSScreen.screens.first?.frame.height ?? 0)
+        guard let located = Self.screen(for: canvas, mainHeight: mainHeight) else { return }
+        let scale = located.screen.backingScaleFactor
+        func current() -> Scene {
+            Self.scene(ids, strip: stripIDs, screen: located.frame,
+                       frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        }
+        func backdropKey(_ scene: Scene) -> SnapshotCache.BackdropKey {
+            .init(display: located.id, scale: scale,
+                  appearance: NSApplication.shared.effectiveAppearance.name.rawValue, areas: scene.areas)
+        }
+        let scene = current()
+        var due: [(id: UInt32, frame: CGRect, takenAt: Double)] = []
+        for id in scene.order {
+            guard let frame = scene.frames[id] else { continue }
+            let takenAt = cache.window(id, key: cacheKey(frame, active: id == scene.key, scale: scale))?.takenAt ?? 0
+            if takenAt < cutoff { due.append((id, frame, id == scene.key ? -1 : takenAt)) }
+        }
+        due.sort { $0.takenAt < $1.takenAt } // active, then missing, then oldest
+        let backdropDue = (cache.backdrop(key: backdropKey(scene))?.takenAt ?? 0) < cutoff
+        guard !due.isEmpty || backdropDue, let (content, _) = try? await Self.listWindows().task.value else { return }
+        for (id, frame, _) in due {
+            guard !Task.isCancelled else { return }
+            guard let item = content.windows.first(where: { $0.windowID == id }) else { continue }
+            captureLaunch = ProcessInfo.processInfo.systemUptime
+            let began = captureLaunch
+            guard let snapshot = try? await captureWindow(item, frame: frame, scale: scale) else { continue }
+            textureBytes -= snapshot.bytes
+            // The user may have switched or resized windows meanwhile.
+            let now = current()
+            guard !Task.isCancelled, now.key == scene.key, now.frames[id]?.size == frame.size else { return }
+            cache.store(snapshot, window: id, key: cacheKey(frame, active: id == scene.key, scale: scale), takenAt: began)
+        }
+        guard backdropDue, !Task.isCancelled,
+              let display = content.displays.first(where: { $0.displayID == located.id }) else { return }
+        let began = ProcessInfo.processInfo.systemUptime
+        guard let image = try? await capture(backdropFilter(display: display, windows: content.windows), scale: scale) else { return }
+        let key = backdropKey(current())
+        guard !Task.isCancelled, key == backdropKey(scene) else { return }
+        cache.store(backdrop: image, key: key, takenAt: began)
     }
 
     /// A live hint for popups and the desktop, without capturing a tiled strip.
@@ -234,8 +382,9 @@ import PaperiCore
         show()
     }
 
-    private struct WindowSnapshot {
+    struct WindowSnapshot {
         let image: CGImage
+        var bytes: Int { image.bytesPerRow * image.height }
         /// Top-left content rectangle within the image, in points; nil for the
         /// fallback unframed capture that still needs an approximate shadow.
         let content: CGRect?
@@ -270,7 +419,7 @@ import PaperiCore
         config.ignoreGlobalClipSingleWindow = true
         config.showsCursor = false
         let reserve = config.width * config.height * 4
-        guard textureBytes + reserve <= 256 * 1024 * 1024 else { throw Failure.memoryBudget }
+        guard textureBytes + reserve <= Self.byteBudget else { throw Failure.memoryBudget }
         textureBytes += reserve
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -286,7 +435,7 @@ import PaperiCore
             try Task.checkCancellation()
             if let content {
                 let bytes = image.bytesPerRow * image.height
-                guard textureBytes - reserve + bytes <= 256 * 1024 * 1024 else { throw Failure.memoryBudget }
+                guard textureBytes - reserve + bytes <= Self.byteBudget else { throw Failure.memoryBudget }
                 textureBytes += bytes - reserve
                 return WindowSnapshot(image: image,
                     content: CGRect(x: content.minX / nativeScale, y: content.minY / nativeScale,
@@ -303,24 +452,8 @@ import PaperiCore
         return WindowSnapshot(image: image, content: nil, imageScale: scale)
     }
 
-    /// Current bounds of `ids` (top-left points, like `SCWindow.frame`),
-    /// straight from WindowServer; windows it does not report are omitted.
-    private static func currentFrames(_ ids: Set<UInt32>) -> [UInt32: CGRect] {
-        var values: [UnsafeRawPointer?] = ids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
-        guard let array = CFArrayCreate(nil, &values, values.count, nil),
-              let rows = CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]] else { return [:] }
-        var frames: [UInt32: CGRect] = [:]
-        for row in rows {
-            guard let id = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
-            frames[id] = rect
-        }
-        return frames
-    }
-
     private static func install(_ snapshot: WindowSnapshot, on layer: CALayer, scale: Double, active: Bool) {
-        guard let content = snapshot.content else {
+        guard let frame = imageFrame(snapshot, height: layer.bounds.height) else {
             layer.contents = snapshot.image
             layer.contentsScale = scale
             layer.contentsGravity = .resize
@@ -334,11 +467,18 @@ import PaperiCore
         image.actions = noActions
         image.contents = snapshot.image
         image.contentsScale = snapshot.imageScale
+        image.frame = frame
+        layer.addSublayer(image)
+    }
+
+    /// Where a native image sits in a window layer `height` points high, so
+    /// that its content covers the layer; nil for an unframed image.
+    private static func imageFrame(_ snapshot: WindowSnapshot, height: Double) -> CGRect? {
+        guard let content = snapshot.content else { return nil }
         let size = CGSize(width: Double(snapshot.image.width) / snapshot.imageScale,
                           height: Double(snapshot.image.height) / snapshot.imageScale)
-        image.frame = CGRect(x: -content.minX, y: layer.bounds.height + content.minY - size.height,
-                             width: size.width, height: size.height)
-        layer.addSublayer(image)
+        return CGRect(x: -content.minX, y: height + content.minY - size.height,
+                      width: size.width, height: size.height)
     }
 
     private func capture(_ filter: SCContentFilter, scale: Double) async throws -> CGImage {
@@ -348,7 +488,7 @@ import PaperiCore
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         let bytes = config.width * config.height * 4
-        guard textureBytes + bytes <= 256 * 1024 * 1024 else { throw Failure.memoryBudget }
+        guard textureBytes + bytes <= Self.byteBudget else { throw Failure.memoryBudget }
         // Reserve before suspension so concurrent captures share the same budget.
         textureBytes += bytes
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)

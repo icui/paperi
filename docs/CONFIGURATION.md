@@ -81,6 +81,12 @@ with an approximate shadow, avoiding native framing inspection at swipe start.
 Changes apply to the next gesture. Native automatically falls back to the simple
 capture when its content bounds cannot be verified.
 
+Images from a swipe are kept in memory for up to 60 seconds (1 second for the
+active window) so that the next swipe starts sooner. They are captured
+again after each landing. To compare without this, run
+`defaults write dev.paperi.app snapshotCacheDisabled -bool YES`; it applies to the
+next swipe. Delete the key to turn it back on.
+
 `swipeDown`, `swipeDownRight`, and `swipeDownLeft` each accept `closeTab`,
 `newWindow`, `openApp`, `minimize`, or `none`. Their defaults are new window, close tab,
 and minimize respectively. Turn right or left after moving down without lifting;

@@ -956,6 +956,8 @@ extension LiveManager {
         }
         guard !gestureBlockedByAnimation else { return ["ok": false, "error": "animation in progress"] }
         cancelMotion(); motionFrames.removeAll()
+        // Its captures would hold up this swipe's own.
+        snapshotWarmTask?.cancel(); snapshotWarmTask = nil
         guard running, AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0, drag == nil else { return fail("mouse interaction") }
         // Head start: list windows while the strip is surveyed below and the
         // capture task waits for the main actor (~9 ms together), instead of
@@ -1048,11 +1050,12 @@ extension LiveManager {
         if let closeWindow { captureIDs.insert(closeWindow) }
         let snapshotIDs = captureIDs
         windowListUsed = true
+        let cache = usableSnapshotCache
         swipeTask = Task { [weak self] in
             do {
                 let prepareStarted = ProcessInfo.processInfo.systemUptime
                 try await overlay.prepare(windows: snapshotIDs, excluding: Set(surveys.keys), canvas: canvas,
-                                          windowList: windowList)
+                                          windowList: windowList, cache: cache)
                 let prepared = ProcessInfo.processInfo.systemUptime
                 guard let self, var state = self.swipe, state.generation == generation else { overlay.hide(); return }
                 guard self.running, AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,
@@ -1840,6 +1843,7 @@ extension LiveManager {
         swipe = state
         let generation = state.generation, space = state.space, overlay = state.overlay
         overlay.stopFrameClock()
+        overlay.stopCaching()
         swipeMetrics["trackingFrames"] = state.frames
         swipeMetrics["trackingDroppedFrames"] = state.droppedFrames
         swipeMetrics["trackingMaxFrameMS"] = state.maxFrameMS
@@ -1950,6 +1954,38 @@ extension LiveManager {
             self.swipeMetrics["landingCorrectionPT"] = result.maxDeviation
             self.swipeMetrics["totalMS"] = (ProcessInfo.processInfo.systemUptime - self.swipeBegan) * 1000
             self.scheduleRefresh()
+            self.warmSnapshots(space: space)
+        }
+    }
+
+    /// Nil while `defaults write dev.paperi.app snapshotCacheDisabled -bool YES`
+    /// is set, to compare swipes with and without cached images.
+    var usableSnapshotCache: SnapshotCache? {
+        guard !UserDefaults.standard.bool(forKey: "snapshotCacheDisabled") else { snapshotCache.clear(); return nil }
+        return snapshotCache
+    }
+
+    /// After a landing, recaptures what the next swipe needs and this one did
+    /// not capture. Not during the swipe, where captures would compete with
+    /// the tracking frames, nor at other times, because every capture keeps
+    /// the macOS capture dot on screen.
+    func warmSnapshots(space: UInt64) {
+        snapshotWarmTask?.cancel()
+        guard let cache = usableSnapshotCache else { return }
+        let cutoff = swipeBegan
+        snapshotWarmTask = Task { [weak self] in
+            // Let focus and the overlay's fade settle.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, self.running, !self.motionActive, NSEvent.pressedMouseButtons == 0,
+                  self.coordinator.display(forSpace: space)?.activeSpaceID == space,
+                  let session = self.coordinator.sessions[space],
+                  let placements = try? session.state.layout.placements(in: session.canvas, gap: self.options.gap),
+                  let surveys = self.cachedStripSurveys(space: space, placements: placements),
+                  let next = self.swipeDestinations(from: session.state.layout, session: session, surveys: surveys) else { return }
+            let ids = LiveReconciliation.swipeCaptureIDs(starts: surveys.compactMapValues(\.frame),
+                                                         destinations: Array(next.ends.values), canvas: session.canvas)
+            await SnapshotTransition(snapshotStyle: self.options.config.gesture.snapshotStyle)
+                .warm(cache, windows: ids, excluding: Set(surveys.keys), canvas: session.canvas, takenBefore: cutoff)
         }
     }
 
