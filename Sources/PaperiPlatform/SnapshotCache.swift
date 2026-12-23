@@ -38,7 +38,7 @@ import AppKit
     }
 
     private struct Backdrop {
-        let image: CGImage
+        let image: SnapshotPixels
         let key: BackdropKey
         let takenAt: Double
     }
@@ -56,7 +56,7 @@ import AppKit
     init(byteLimit: Int = 192 * 1024 * 1024) { self.byteLimit = byteLimit }
 
     var bytes: Int {
-        entries.values.reduce(backdropEntry.map { $0.image.bytesPerRow * $0.image.height } ?? 0) { $0 + $1.snapshot.bytes }
+        entries.values.reduce(backdropEntry.map { $0.image.bytes } ?? 0) { $0 + $1.snapshot.bytes }
     }
 
     func window(_ id: UInt32, key: Key, now: Double = ProcessInfo.processInfo.systemUptime) -> Entry? {
@@ -65,7 +65,7 @@ import AppKit
         return entry
     }
 
-    func backdrop(key: BackdropKey, now: Double = ProcessInfo.processInfo.systemUptime) -> (image: CGImage, takenAt: Double)? {
+    func backdrop(key: BackdropKey, now: Double = ProcessInfo.processInfo.systemUptime) -> (image: SnapshotPixels, takenAt: Double)? {
         guard let entry = backdropEntry, entry.key == key, now - entry.takenAt <= Self.maxAge else { return nil }
         return (entry.image, entry.takenAt)
     }
@@ -75,7 +75,7 @@ import AppKit
         trim(now: takenAt)
     }
 
-    func store(backdrop image: CGImage, key: BackdropKey, takenAt: Double) {
+    func store(backdrop image: SnapshotPixels, key: BackdropKey, takenAt: Double) {
         backdropEntry = Backdrop(image: image, key: key, takenAt: takenAt)
         trim(now: takenAt)
     }

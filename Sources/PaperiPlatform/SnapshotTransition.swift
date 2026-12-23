@@ -172,13 +172,13 @@ import PaperiCore
             reused[id] = cache?.window(id, key: key)?.snapshot
         }
         let cachedBackdrop = cache?.backdrop(key: backdropKey)
-        textureBytes = reused.values.reduce(cachedBackdrop.map { $0.image.bytesPerRow * $0.image.height } ?? 0) { $0 + $1.bytes }
+        textureBytes = reused.values.reduce(cachedBackdrop?.image.bytes ?? 0) { $0 + $1.bytes }
         guard textureBytes <= Self.byteBudget else { throw Failure.memoryBudget }
         capturePhases["cachedWindows"] = reused.count
         capturePhases["cachedBackground"] = cachedBackdrop != nil
 
         let missing = ids.subtracting(reused.keys)
-        var background: Task<CGImage, Error>?
+        var background: Task<SnapshotPixels, Error>?
         var windowCaptures: [UInt32: Task<WindowSnapshot, Error>] = [:]
         defer {
             background?.cancel()
@@ -217,9 +217,9 @@ import PaperiCore
         }
         let launched = captureLaunch
         if let cachedBackdrop {
-            root.contents = cachedBackdrop.image
+            root.contents = cachedBackdrop.image.surface
         } else if let image = try await background?.value {
-            root.contents = image
+            root.contents = image.surface
             cache?.store(backdrop: image, key: backdropKey, takenAt: launched)
         }
         root.contentsScale = scale
@@ -383,8 +383,8 @@ import PaperiCore
     }
 
     struct WindowSnapshot {
-        let image: CGImage
-        var bytes: Int { image.bytesPerRow * image.height }
+        let image: SnapshotPixels
+        var bytes: Int { image.bytes }
         /// Top-left content rectangle within the image, in points; nil for the
         /// fallback unframed capture that still needs an approximate shadow.
         let content: CGRect?
@@ -422,7 +422,7 @@ import PaperiCore
         guard textureBytes + reserve <= Self.byteBudget else { throw Failure.memoryBudget }
         textureBytes += reserve
         do {
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let image = try await Self.shoot(filter, config)
             timing["shotMS"] = Self.ms(started)
             timing["pixels"] = image.width * image.height
             try Task.checkCancellation()
@@ -434,7 +434,7 @@ import PaperiCore
             timing["scanMS"] = Self.ms(scanning)
             try Task.checkCancellation()
             if let content {
-                let bytes = image.bytesPerRow * image.height
+                let bytes = image.bytes
                 guard textureBytes - reserve + bytes <= Self.byteBudget else { throw Failure.memoryBudget }
                 textureBytes += bytes - reserve
                 return WindowSnapshot(image: image,
@@ -454,7 +454,7 @@ import PaperiCore
 
     private static func install(_ snapshot: WindowSnapshot, on layer: CALayer, scale: Double, active: Bool) {
         guard let frame = imageFrame(snapshot, height: layer.bounds.height) else {
-            layer.contents = snapshot.image
+            layer.contents = snapshot.image.surface
             layer.contentsScale = scale
             layer.contentsGravity = .resize
             addShadow(to: layer, image: snapshot.image, scale: scale, active: active)
@@ -465,7 +465,7 @@ import PaperiCore
         // carry the native rim and asymmetric shadow margins.
         let image = CALayer()
         image.actions = noActions
-        image.contents = snapshot.image
+        image.contents = snapshot.image.surface
         image.contentsScale = snapshot.imageScale
         image.frame = frame
         layer.addSublayer(image)
@@ -481,7 +481,15 @@ import PaperiCore
                       width: size.width, height: size.height)
     }
 
-    private func capture(_ filter: SCContentFilter, scale: Double) async throws -> CGImage {
+    private nonisolated static func shoot(_ filter: SCContentFilter, _ config: SCStreamConfiguration) async throws -> SnapshotPixels {
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = CGColorSpace.displayP3
+        let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
+        guard let pixels = SnapshotPixels(sample) else { throw Failure.noImage }
+        return pixels
+    }
+
+    private func capture(_ filter: SCContentFilter, scale: Double) async throws -> SnapshotPixels {
         let config = SCStreamConfiguration()
         config.width = max(1, Int(filter.contentRect.width * scale))
         config.height = max(1, Int(filter.contentRect.height * scale))
@@ -491,14 +499,14 @@ import PaperiCore
         guard textureBytes + bytes <= Self.byteBudget else { throw Failure.memoryBudget }
         // Reserve before suspension so concurrent captures share the same budget.
         textureBytes += bytes
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        textureBytes += image.bytesPerRow * image.height - bytes
+        let image = try await Self.shoot(filter, config)
+        textureBytes += image.bytes - bytes
         return image
     }
 
     /// Fallback for nonopaque content whose native framing cannot be located
     /// reliably. A path keeps the approximate shadow cheap to move.
-    private static func addShadow(to layer: CALayer, image: CGImage, scale: Double, active: Bool) {
+    private static func addShadow(to layer: CALayer, image: SnapshotPixels, scale: Double, active: Bool) {
         let radius = cornerRadius(of: image) / scale
         layer.shadowPath = CGPath(roundedRect: layer.bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
         layer.shadowColor = NSColor.black.cgColor
@@ -509,15 +517,9 @@ import PaperiCore
 
     /// A rounded corner of radius r first turns opaque on the diagonal at
     /// r * (1 - 1/sqrt 2); read that from the top-left corner of the capture.
-    private static func cornerRadius(of image: CGImage) -> Double {
+    private static func cornerRadius(of image: SnapshotPixels) -> Double {
         let n = min(64, image.width, image.height)
-        guard n > 0, let corner = image.cropping(to: CGRect(x: 0, y: 0, width: n, height: n)),
-              let context = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = context.data?.assumingMemoryBound(to: UInt8.self) else { return 0 }
-        context.draw(corner, in: CGRect(x: 0, y: 0, width: n, height: n))
-        guard let first = (0..<n).first(where: { data[($0 * n + $0) * 4 + 3] >= 128 }) else { return 0 }
+        guard let first = image.readAlpha({ alpha in (0..<n).first(where: { alpha($0, $0) >= 128 }) }) else { return 0 }
         return Double(first) / (1 - 1 / 2.0.squareRoot())
     }
 
@@ -889,7 +891,7 @@ import PaperiCore
 
     private static let noActions: [String: any CAAction] = ["position": NSNull(), "bounds": NSNull(),
                                                             "contents": NSNull(), "frame": NSNull()]
-    enum Failure: Error { case permission, display, missingWindow, memoryBudget }
+    enum Failure: Error { case permission, display, missingWindow, memoryBudget, noImage }
 }
 
 /// Display link target. The link retains its target until invalidated.

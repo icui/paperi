@@ -1,13 +1,13 @@
 import AppKit
+import IOSurface
 import Testing
 @testable import PaperiPlatform
 
 @MainActor
 struct SnapshotCacheTests {
-    private func image() -> CGImage {
-        CGContext(data: nil, width: 10, height: 10, bitsPerComponent: 8, bytesPerRow: 40,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    private func image() -> SnapshotPixels {
+        SnapshotPixels(surface: IOSurface(properties: [.width: 10, .height: 10, .bytesPerElement: 4,
+                                                       .pixelFormat: kCVPixelFormatType_32BGRA])!)
     }
     private func snapshot() -> SnapshotTransition.WindowSnapshot { .init(image: image(), content: nil, imageScale: 2) }
     private func key(width: Double = 800, active: Bool = false) -> SnapshotCache.Key {
