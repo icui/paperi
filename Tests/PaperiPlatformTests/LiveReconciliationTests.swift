@@ -216,6 +216,12 @@ import PaperiCore
         #expect(!LiveReconciliation.handoff(previous: [1: actual], current: [:], targets: [1: target]).settled)
         var resized = actual; resized.width += 10
         #expect(!LiveReconciliation.handoff(previous: [1: actual], current: [1: resized], targets: [1: target]).settled)
+        // Terminal rounds height to whole text rows; landing keeps the observed size.
+        let rounded = Rect(x: -500, y: 40, width: 600, height: 703)
+        let roundedResult = LiveReconciliation.handoff(previous: [1: rounded], current: [1: rounded], targets: [1: target])
+        #expect(roundedResult.settled)
+        #expect(roundedResult.landing[1] == rounded)
+        #expect(roundedResult.maxDeviation == 0)
     }
 
     @Test func swipeCommandRejectsInvalidTravelAndVerticalDirections() {

@@ -566,7 +566,7 @@ import PaperiCore
         for (wid, layer) in layers {
             guard let frame = frames[wid] else { continue }
             layer.removeAnimation(forKey: "slide")
-            layer.position = center(frame)
+            layer.position = center(frame, size: layer.bounds.size)
             layer.removeAnimation(forKey: "depth")
             layer.zPosition = depth(frame)
         }
@@ -584,11 +584,12 @@ import PaperiCore
         CATransaction.setDisableActions(true)
         for (wid, layer) in layers {
             guard let end = samples.last?[wid] else { continue }
+            let size = layer.bounds.size
             let shown = layer.presentation()?.position ?? layer.position
-            var values = samples.map { $0[wid].map(center) ?? shown }
+            var values = samples.map { $0[wid].map { center($0, size: size) } ?? shown }
             values[0] = shown
             layer.removeAnimation(forKey: "slide")
-            layer.position = center(end)
+            layer.position = center(end, size: size)
             let animation = CAKeyframeAnimation(keyPath: "position")
             animation.values = values.map { NSValue(point: $0) }
             animation.calculationMode = .linear
@@ -706,7 +707,7 @@ import PaperiCore
         for (wid, layer) in layers {
             guard let frame = frames[wid] else { continue }
             let from = layer.presentation()?.position ?? layer.position
-            let to = center(frame)
+            let to = center(frame, size: layer.bounds.size)
             layer.removeAnimation(forKey: "depth")
             layer.zPosition = depth(frame)
             layer.removeAnimation(forKey: "slide")
@@ -738,11 +739,12 @@ import PaperiCore
         CATransaction.setDisableActions(true)
         for (wid, layer) in layers {
             guard let frame = frames[wid] else { continue }
+            let size = layer.bounds.size
             let from = layer.presentation()?.position ?? layer.position
-            let to = center(frame)
+            let to = center(frame, size: size)
             layer.removeAnimation(forKey: "slide")
             layer.position = to
-            var values = samples.map { $0[wid].map(center) ?? from }
+            var values = samples.map { $0[wid].map { center($0, size: size) } ?? from }
             values[0] = from
             values[steps] = to
             animateDepth(layer, frames: samples.compactMap { $0[wid] }, duration: duration)
@@ -878,9 +880,18 @@ import PaperiCore
     /// Overlays still fading out; later captures must not see them.
     private static var fading: Set<CGWindowID> = []
 
-    private func center(_ frame: Rect) -> CGPoint {
-        let rect = local(frame)
-        return CGPoint(x: rect.midX, y: rect.midY)
+    /// Layer center that places a captured image of `size` at `frame`'s
+    /// top-left corner. Using `size` rather than `frame.size` keeps windows
+    /// that round their size (e.g. Terminal's whole text rows) aligned to
+    /// their real top-left corner when landing on layout targets.
+    nonisolated static func layerCenter(_ frame: Rect, size: CGSize,
+                                        screenFrame: CGRect, mainHeight: Double) -> CGPoint {
+        CGPoint(x: frame.x - screenFrame.minX + size.width / 2,
+                y: mainHeight - frame.y - size.height / 2 - screenFrame.minY)
+    }
+
+    private func center(_ frame: Rect, size: CGSize) -> CGPoint {
+        Self.layerCenter(frame, size: size, screenFrame: screenFrame, mainHeight: mainHeight)
     }
 
     private func local(_ frame: Rect) -> CGRect {

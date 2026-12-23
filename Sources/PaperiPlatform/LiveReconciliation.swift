@@ -228,7 +228,7 @@ enum LiveReconciliation {
             if let before = previous[wid] {
                 if abs(before.x - now.x) > tolerance || abs(before.y - now.y) > tolerance || abs(before.width - now.width) > tolerance || abs(before.height - now.height) > tolerance { settled = false }
             } else { settled = false }
-            landing[wid] = Rect(x: now.x, y: now.y, width: target.width, height: target.height)
+            landing[wid] = now
             deviation = max(deviation, abs(now.x - target.x), abs(now.y - target.y))
         }
         return (settled, landing, deviation)
